@@ -69,13 +69,7 @@ func RestoreMediaMetadata(ctx context.Context, pool *pgxpool.Pool, item MediaMet
 			return err
 		}
 		if item.NegativeTags != nil {
-			if _, err := tx.Exec(ctx, `DELETE FROM media_negative_tag WHERE media_id=$1`, item.ID); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `WITH upserted AS (
- INSERT INTO tag (name) SELECT DISTINCT unnest($2::text[]) ORDER BY 1
- ON CONFLICT (name) DO UPDATE SET name=EXCLUDED.name RETURNING id
- ) INSERT INTO media_negative_tag (media_id,tag_id) SELECT $1,id FROM upserted`, item.ID, item.NegativeTags); err != nil {
+			if err := replaceTagLinksTx(ctx, tx, "media_negative_tag", item.ID, item.NegativeTags); err != nil {
 				return err
 			}
 		}

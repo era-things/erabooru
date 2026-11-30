@@ -87,7 +87,7 @@ func TestMediaImportLifecycle(t *testing.T) {
 	}
 	defer pool.Exec(context.Background(), "DELETE FROM media WHERE id=$1", result.ID)
 	var generation, mediaStatus, embeddingStatus, originalName string
-	var stored pgvector.Vector
+	var stored pgvector.HalfVector
 	if err := pool.QueryRow(ctx, `SELECT m.generation,m.status,e.status,e.value,m.original_name FROM media m JOIN media_embedding e ON e.media_id=m.id WHERE m.id=$1`, result.ID).Scan(&generation, &mediaStatus, &embeddingStatus, &stored, &originalName); err != nil {
 		t.Fatal(err)
 	}

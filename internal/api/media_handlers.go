@@ -260,6 +260,12 @@ func similarMediaByIDHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 		if !ok {
 			return
 		}
+		cursor := c.Query("cursor")
+		approximate := c.Query("approximate") == "true"
+		if approximate && cursor != "" {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "approximate searches return a single page"})
+			return
+		}
 		space := strings.TrimSpace(c.DefaultQuery("space", db.DefaultEmbeddingSpace))
 		limit, err := strconv.Atoi(c.DefaultQuery("limit", "5"))
 		if err != nil || limit < 1 {
@@ -287,7 +293,17 @@ func similarMediaByIDHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 		filterExpr = strings.TrimSpace(filterExpr)
 
-		results, nextCursor, err := search.SimilarMediaByVector(c.Request.Context(), pool, space, vector, limit, c.Query("cursor"), id, filterExpr)
+		var results []db.Media
+		var nextCursor string
+		if approximate {
+			results, err = search.ApproximateSimilarMediaByVector(c.Request.Context(), pool, space, vector, limit, id, filterExpr)
+		} else {
+			results, nextCursor, err = search.SimilarMediaByVector(c.Request.Context(), pool, space, vector, limit, cursor, id, filterExpr)
+		}
+		if errors.Is(err, search.ErrInvalidCursor) {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid cursor"})
+			return
+		}
 		if err != nil {
 			log.Printf("similar media search: %v", err)
 			c.AbortWithStatus(http.StatusInternalServerError)

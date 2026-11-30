@@ -59,6 +59,10 @@ INSERT INTO tag_statistics_state (singleton) VALUES (true) ON CONFLICT DO NOTHIN
 	if _, err := pool.Exec(ctx, tagReviewSchema); err != nil {
 		return err
 	}
+	return ensureTagStatisticsInitialized(ctx, pool)
+}
+
+func ensureTagStatisticsInitialized(ctx context.Context, pool *pgxpool.Pool) error {
 	var initialized bool
 	if err := pool.QueryRow(ctx, `SELECT initialized FROM tag_statistics_state`).Scan(&initialized); err != nil {
 		return err
@@ -95,13 +99,13 @@ WITH examples AS (
  SELECT media_id, tag_id, false AS positive FROM media_negative_tag
 )
 SELECT x.tag_id, e.space_id,
- sum(e.value) FILTER (WHERE x.positive) AS positive_sum,
+ sum(e.value::vector(768)) FILTER (WHERE x.positive) AS positive_sum,
  count(*) FILTER (WHERE x.positive) AS positive_count,
- sum(e.value) FILTER (WHERE NOT x.positive) AS negative_sum,
+ sum(e.value::vector(768)) FILTER (WHERE NOT x.positive) AS negative_sum,
  count(*) FILTER (WHERE NOT x.positive) AS negative_count, e.profile
 FROM examples x JOIN tag t ON t.id=x.tag_id
 JOIN media_embedding e ON e.media_id=x.media_id AND e.status='ready' AND e.value IS NOT NULL
-WHERE t.name <> 'tagme' AND vector_norm(e.value) > 0
+WHERE t.name <> 'tagme' AND l2_norm(e.value) > 0
 GROUP BY x.tag_id, e.space_id, e.profile;
 DELETE FROM tag_statistics;
 INSERT INTO tag_statistics SELECT * FROM rebuilt_tag_statistics;
@@ -128,7 +132,7 @@ func readTagExamplesTx(ctx context.Context, tx pgx.Tx, mediaID string) (tagExamp
 SELECT x.tag_id, e.space_id, x.positive, e.profile, e.value
 FROM examples x JOIN tag t ON t.id=x.tag_id
 JOIN media_embedding e ON e.media_id=$1 AND e.status='ready' AND e.value IS NOT NULL
-WHERE t.name <> 'tagme' AND vector_norm(e.value)>0`, mediaID)
+WHERE t.name <> 'tagme' AND l2_norm(e.value)>0`, mediaID)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +140,7 @@ WHERE t.name <> 'tagme' AND vector_norm(e.value)>0`, mediaID)
 	out := tagExamples{}
 	for rows.Next() {
 		var key tagExampleKey
-		var value pgvector.Vector
+		var value pgvector.HalfVector
 		if err := rows.Scan(&key.tagID, &key.space, &key.positive, &key.profile, &value); err != nil {
 			return nil, err
 		}
@@ -322,23 +326,28 @@ func RecommendTags(ctx context.Context, pool *pgxpool.Pool, mediaID string) (Tag
 	if err != nil {
 		return out, err
 	}
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM media_embedding WHERE media_id=$1 AND space_id=$2 AND status='ready' AND vector_norm(value)>0)`, mediaID, DefaultEmbeddingSpace).Scan(&out.EmbeddingReady); err != nil {
+	var profile string
+	var targetVec pgvector.Vector
+	err = tx.QueryRow(ctx, `SELECT profile, l2_normalize(value::vector(768))
+FROM media_embedding WHERE media_id=$1 AND space_id=$2 AND status='ready' AND value IS NOT NULL AND l2_norm(value)>0`,
+		mediaID, DefaultEmbeddingSpace).Scan(&profile, &targetVec)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return out, err
 	}
-	if out.EmbeddingReady {
+	out.EmbeddingReady = err == nil
+	if out.EmbeddingReady && profile != "" {
 		score := (tagmodel.ScoreSQL{
-			Value: "value", ValueNorm: "vector_norm(value)",
+			Value: "$3::vector(768)", ValueNorm: "1::float8",
 			Positive: "positive_sum", PositiveNorm: "vector_norm(positive_sum)",
 			Negative: "negative_sum", NegativeNorm: "vector_norm(negative_sum)", NegativeCount: "negative_count",
 			Classifier: "main", Weights: "weights", Bias: "bias",
 		}).Expression()
 		rows, err = tx.Query(ctx, `WITH candidates AS (
- SELECT t.name,s.positive_count,s.positive_sum,s.negative_count,s.negative_sum,e.value,
- c.weights,c.bias,(s.positive_count >= $3 AND c.weights IS NOT NULL AND c.model_version=$4) AS main
- FROM media_embedding e JOIN tag_statistics s USING(space_id,profile)
+ SELECT t.name,s.positive_count,s.positive_sum,s.negative_count,s.negative_sum,
+ c.weights,c.bias,(s.positive_count >= $4 AND c.weights IS NOT NULL AND c.model_version=$5) AS main
+ FROM tag_statistics s
  JOIN tag t ON t.id=s.tag_id LEFT JOIN tag_classifier c USING(tag_id,space_id,profile)
- WHERE e.media_id=$1 AND e.space_id=$2 AND e.status='ready' AND vector_dims(e.value)=768
- AND e.profile<>'' AND vector_norm(e.value)>0 AND s.positive_count>0 AND t.name<>'tagme'
+ WHERE s.space_id=$2 AND s.profile=$7 AND s.positive_count>0 AND t.name<>'tagme'
  AND NOT EXISTS (SELECT FROM media_tag mt WHERE mt.media_id=$1 AND mt.tag_id=t.id)
  AND NOT EXISTS (SELECT FROM media_negative_tag n WHERE n.media_id=$1 AND n.tag_id=t.id)
  ), scored AS (
@@ -348,9 +357,9 @@ func RecommendTags(ctx context.Context, pool *pgxpool.Pool, mediaID string) (Tag
  SELECT *,row_number() OVER(PARTITION BY main ORDER BY score DESC,name) AS pos
  FROM scored WHERE score IS NOT NULL AND (main OR score > 0)
  )
- SELECT name,score,positive_count,main,main AND score < $5::float8 FROM ranked
- WHERE (main AND (score >= $5 OR pos <= 6)) OR (NOT main AND pos <= 10)
- ORDER BY main DESC,score DESC,name`, mediaID, DefaultEmbeddingSpace, minimumRecommendationExamples, tagmodel.Version, tagmodel.Margin)
+ SELECT name,score,positive_count,main,main AND score < $6::float8 FROM ranked
+ WHERE (main AND (score >= $6 OR pos <= 6)) OR (NOT main AND pos <= 10)
+ ORDER BY main DESC,score DESC,name`, mediaID, DefaultEmbeddingSpace, targetVec, minimumRecommendationExamples, tagmodel.Version, tagmodel.Margin, profile)
 		if err != nil {
 			return out, err
 		}

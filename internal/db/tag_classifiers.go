@@ -81,7 +81,7 @@ func BeginClassifierRebuild(ctx context.Context, pool *pgxpool.Pool, id int64, l
 		return err
 	}
 	if legacyProfile != "" {
-		if _, err = tx.Exec(ctx, `UPDATE media_embedding SET profile=$1 WHERE profile='' AND space_id='vision' AND status='ready' AND vector_dims(value)=768`, legacyProfile); err != nil {
+		if _, err = tx.Exec(ctx, `UPDATE media_embedding SET profile=$1 WHERE profile='' AND space_id='vision' AND status='ready' AND value IS NOT NULL`, legacyProfile); err != nil {
 			return err
 		}
 	}
@@ -141,13 +141,13 @@ func (s *classifierSnapshot) read(ctx context.Context, tx pgx.Tx, rebuild bool) 
  ), weak AS (
  SELECT e.media_id,2 AS source FROM media_embedding e
  WHERE e.space_id=$2 AND e.profile=$3 AND e.status='ready' AND e.value IS NOT NULL
- AND vector_dims(e.value)=768 AND vector_norm(e.value)>0
+ AND l2_norm(e.value)>0
  AND NOT EXISTS(SELECT FROM confirmed c WHERE c.media_id=e.media_id)
  ORDER BY e.media_id LIMIT $4
  )
  SELECT x.source,e.value FROM (SELECT * FROM confirmed UNION ALL SELECT * FROM weak) x
  JOIN media_embedding e ON e.media_id=x.media_id AND e.space_id=$2 AND e.profile=$3
- WHERE e.status='ready' AND e.value IS NOT NULL AND vector_dims(e.value)=768 AND vector_norm(e.value)>0
+ WHERE e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0
  ORDER BY x.source,x.media_id`, s.tagID, DefaultEmbeddingSpace, s.profile, min(tagmodel.WeakLimit, 4*count))
 	if err != nil {
 		return err
@@ -155,7 +155,7 @@ func (s *classifierSnapshot) read(ctx context.Context, tx pgx.Tx, rebuild bool) 
 	defer rows.Close()
 	for rows.Next() {
 		var source int
-		var v pgvector.Vector
+		var v pgvector.HalfVector
 		if err := rows.Scan(&source, &v); err != nil {
 			return err
 		}
