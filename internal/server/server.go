@@ -79,6 +79,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	r := gin.New()
 	r.Use(api.GinLogger(), gin.Recovery(), api.CORSMiddleware())
 	r.GET("/health", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	r.GET("/api/stats", api.MediaStatsHandler(pool))
 	api.RegisterMediaRoutes(r, pool, store, riverClient, inference)
 	api.RegisterTagRoutes(r, pool)
 	api.RegisterAdminRoutes(r, pool, store, riverClient)

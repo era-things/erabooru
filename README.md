@@ -112,6 +112,10 @@ one video share that batch. When a batch contains frames from multiple items,
 its execution duration appears in each item's summary; these durations should
 not be summed across items. Text searches retain their separate timing line.
 
+### Media library statistics
+
+`GET /api/stats` returns `media_count`, `image_count`, `video_count`, `size_bytes` and `last_activity`. Counts and size cover recorded originals, including uploads still processing. Media with unknown type contributes to the total. Size excludes previews and embeddings. Activity is the latest recorded upload or completed deletion, or `null` for a library without either. The separate `/health` route reports availability.
+
 ### Uploading media and preserving its original name
 
 Clients can [check a content hash before uploading](docs/upload-existence.md) to skip existing media without decoding or transferring it.
