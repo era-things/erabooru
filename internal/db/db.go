@@ -59,7 +59,7 @@ type Embedding struct {
 const (
 	DefaultEmbeddingSpace = "vision"
 	EmbeddingDimensions   = 768
-	currentSchemaVersion  = 7
+	currentSchemaVersion  = 9
 )
 
 var iterativeScanCache sync.Map // map[string]bool keyed by host:port/database
@@ -410,6 +410,19 @@ CREATE TABLE IF NOT EXISTS app_settings (
 	if err := migrateTagStatistics(ctx, pool); err != nil {
 		return err
 	}
+	if _, err := pool.Exec(ctx, `DO $$
+DECLARE tbl text;
+BEGIN
+	FOREACH tbl IN ARRAY ARRAY['media', 'media_embedding', 'media_tag', 'media_negative_tag', 'tag', 'tag_statistics', 'tag_classifier'] LOOP
+		IF to_regclass(tbl) IS NOT NULL THEN
+			EXECUTE format('DROP TRIGGER IF EXISTS tag_review_changed ON %I', tbl);
+		END IF;
+	END LOOP;
+END $$;
+DROP FUNCTION IF EXISTS invalidate_tag_review();
+DROP TABLE IF EXISTS tag_review_state;`); err != nil {
+		return err
+	}
 	if err := EnsureHiddenTagDefaults(ctx, pool); err != nil {
 		return err
 	}
@@ -473,29 +486,49 @@ SELECT id, 'upload', uploaded_at FROM media WHERE id = $1 ON CONFLICT DO NOTHING
 
 // QueueEmbeddingTx preserves an already-ready vector for this media generation.
 func QueueEmbeddingTx(ctx context.Context, tx pgx.Tx, mediaID, generation, space string) (bool, error) {
-	var changed bool
-	err := withTagStatisticsTx(ctx, tx, mediaID, func() error {
-		result, err := tx.Exec(ctx, `INSERT INTO media_embedding (media_id, space_id, generation, status)
+	if err := LockMediaTx(ctx, tx, mediaID); err != nil {
+		return false, err
+	}
+	var queued bool
+	var oldProfile *string
+	err := tx.QueryRow(ctx, `WITH previous AS (
+ SELECT profile FROM media_embedding WHERE media_id=$1 AND space_id=$2
+ AND status='ready' AND value IS NOT NULL AND l2_norm(value)>0
+), queued AS (
+ INSERT INTO media_embedding (media_id, space_id, generation, status)
 VALUES ($1, $2, $3, 'queued')
 ON CONFLICT (media_id, space_id) DO UPDATE
 SET generation = EXCLUDED.generation, status = 'queued', error = NULL, value = NULL, profile = ''
-WHERE media_embedding.generation <> EXCLUDED.generation OR media_embedding.status <> 'ready'`, mediaID, space, generation)
-		changed = err == nil && result.RowsAffected() == 1
-		return err
-	})
-	return changed, err
+WHERE media_embedding.generation <> EXCLUDED.generation OR media_embedding.status <> 'ready'
+ RETURNING 1
+)
+SELECT EXISTS (SELECT FROM queued), (SELECT profile FROM previous)`, mediaID, space, generation).Scan(&queued, &oldProfile)
+	if err != nil {
+		return false, err
+	}
+	if queued && oldProfile != nil {
+		return true, markDirtyEmbeddingTagsTx(ctx, tx, mediaID, space, *oldProfile)
+	}
+	return queued, nil
 }
 
 // ImportEmbeddingTx records a supplied vector before metadata ingestion completes.
 func ImportEmbeddingTx(ctx context.Context, tx pgx.Tx, mediaID, generation string, value pgvector.Vector, profile ...string) error {
-	return withTagStatisticsTx(ctx, tx, mediaID, func() error {
-		result, err := tx.Exec(ctx, `INSERT INTO media_embedding (media_id, space_id, generation, status, value, profile)
-SELECT id, $3, generation, 'ready', $4, $5 FROM media WHERE id=$1 AND generation=$2`, mediaID, generation, DefaultEmbeddingSpace, toStoredHalfVector(value), embeddingProfile(profile))
-		if err == nil && result.RowsAffected() != 1 {
-			return pgx.ErrNoRows
-		}
+	if err := LockMediaTx(ctx, tx, mediaID); err != nil {
 		return err
-	})
+	}
+	var usable bool
+	activeProfile := embeddingProfile(profile)
+	err := tx.QueryRow(ctx, `INSERT INTO media_embedding (media_id, space_id, generation, status, value, profile)
+SELECT id, $3, generation, 'ready', $4, $5 FROM media WHERE id=$1 AND generation=$2
+RETURNING l2_norm(value)>0`, mediaID, generation, DefaultEmbeddingSpace, toStoredHalfVector(value), activeProfile).Scan(&usable)
+	if err != nil {
+		return err
+	}
+	if !usable {
+		return nil
+	}
+	return markDirtyEmbeddingTagsTx(ctx, tx, mediaID, DefaultEmbeddingSpace, activeProfile)
 }
 
 func StartEmbedding(ctx context.Context, pool *pgxpool.Pool, mediaID, generation, space string) (bool, error) {
@@ -518,17 +551,22 @@ func CompleteEmbedding(ctx context.Context, pool *pgxpool.Pool, mediaID, generat
 		return err
 	}
 	defer tx.Rollback(ctx)
-	err = withTagStatisticsTx(ctx, tx, mediaID, func() error {
-		result, err := tx.Exec(ctx, `UPDATE media_embedding e SET status = 'ready', error = NULL, value = $4, profile = $5
-FROM media m WHERE e.media_id = m.id AND e.media_id = $1 AND e.space_id = $2
-AND e.generation = $3 AND m.generation = $3 AND m.status = 'ready' AND e.status IN ('queued', 'processing', 'retrying')`, mediaID, space, generation, toStoredHalfVector(value), embeddingProfile(profile))
-		if err == nil && result.RowsAffected() != 1 {
-			return pgx.ErrNoRows
-		}
+	if err := LockMediaTx(ctx, tx, mediaID); err != nil {
 		return err
-	})
+	}
+	var usable bool
+	activeProfile := embeddingProfile(profile)
+	err = tx.QueryRow(ctx, `UPDATE media_embedding e SET status = 'ready', error = NULL, value = $4, profile = $5
+FROM media m WHERE e.media_id = m.id AND e.media_id = $1 AND e.space_id = $2
+AND e.generation = $3 AND m.generation = $3 AND m.status = 'ready' AND e.status IN ('queued', 'processing', 'retrying')
+RETURNING l2_norm(e.value)>0`, mediaID, space, generation, toStoredHalfVector(value), activeProfile).Scan(&usable)
 	if err != nil {
 		return err
+	}
+	if usable {
+		if err := markDirtyEmbeddingTagsTx(ctx, tx, mediaID, space, activeProfile); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }
@@ -632,7 +670,7 @@ func SetMediaTags(ctx context.Context, pool *pgxpool.Pool, mediaID string, names
 		return err
 	}
 	defer tx.Rollback(ctx)
-	err = withTagStatisticsTx(ctx, tx, mediaID, func() error {
+	err = withDirtyMediaTagsTx(ctx, tx, mediaID, func() error {
 		exists, err := MediaExists(ctx, tx, mediaID)
 		if err != nil {
 			return err

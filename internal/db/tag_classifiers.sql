@@ -40,6 +40,48 @@ ALTER TABLE tag_statistics_state ADD COLUMN IF NOT EXISTS pool_refreshed_at time
 CREATE TABLE IF NOT EXISTS classifier_pool_dirty (
  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton)
 );
+
+DO $$
+BEGIN
+ IF to_regclass('dirty_tag_statistics') IS NOT NULL AND NOT EXISTS (
+  SELECT FROM pg_attribute WHERE attrelid=to_regclass('dirty_tag_statistics') AND attname='profile' AND NOT attisdropped
+ ) THEN
+  CREATE TEMP TABLE legacy_dirty_tags ON COMMIT DROP AS SELECT tag_id FROM dirty_tag_statistics;
+  DROP TABLE dirty_tag_statistics;
+ END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS dirty_tag_statistics (
+ tag_id bigint NOT NULL REFERENCES tag(id) ON DELETE CASCADE,
+ space_id text NOT NULL REFERENCES embedding_space(id),
+ profile text NOT NULL,
+ revision bigint NOT NULL DEFAULT 1,
+ PRIMARY KEY (tag_id, space_id, profile)
+);
+
+DO $$
+BEGIN
+ IF to_regclass('pg_temp.legacy_dirty_tags') IS NOT NULL THEN
+  INSERT INTO dirty_tag_statistics (tag_id, space_id, profile)
+  SELECT d.tag_id, s.space_id, s.profile FROM legacy_dirty_tags d JOIN tag_statistics s USING (tag_id)
+  UNION
+  SELECT d.tag_id, c.space_id, c.profile FROM legacy_dirty_tags d JOIN tag_classifier c USING (tag_id)
+  UNION
+  SELECT d.tag_id, e.space_id, e.profile FROM legacy_dirty_tags d
+  JOIN (SELECT tag_id, media_id FROM media_tag UNION ALL SELECT tag_id, media_id FROM media_negative_tag) x USING (tag_id)
+  JOIN media_embedding e USING (media_id)
+  WHERE e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0;
+  -- Restore single-precision sums even for cohorts with no pending work.
+  UPDATE tag_statistics_state SET initialized=false;
+ END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS media_negative_tag_examples_idx ON media_negative_tag (tag_id, media_id);
+DO $$
+BEGIN
+ EXECUTE format('DROP INDEX IF EXISTS %I.media_negative_tag_tag_id_idx', current_schema());
+END $$;
+
 CREATE OR REPLACE FUNCTION mark_classifier_pool_dirty() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF TG_OP <> 'INSERT' AND OLD.space_id='vision' AND OLD.status='ready' AND OLD.profile<>'' THEN

@@ -57,7 +57,7 @@ func RestoreMediaMetadata(ctx context.Context, pool *pgxpool.Pool, item MediaMet
 		return err
 	}
 	defer tx.Rollback(ctx)
-	err = withTagStatisticsTx(ctx, tx, item.ID, func() error {
+	err = withDirtyMediaTagsTx(ctx, tx, item.ID, func() error {
 		exists, err := MediaExists(ctx, tx, item.ID)
 		if err != nil || !exists {
 			if err != nil {

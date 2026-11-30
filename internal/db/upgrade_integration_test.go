@@ -94,7 +94,21 @@ INSERT INTO tag_statistics_state (singleton, initialized) VALUES (true, true);
 	if _, err := v6Pool.Exec(ctx, classifierSchema); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v6Pool.Exec(ctx, tagReviewSchema); err != nil {
+	if _, err := v6Pool.Exec(ctx, `
+CREATE TABLE IF NOT EXISTS tag_review_state (
+	singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+	revision bigint NOT NULL DEFAULT 0
+);
+INSERT INTO tag_review_state(singleton) VALUES(true) ON CONFLICT DO NOTHING;
+CREATE OR REPLACE FUNCTION invalidate_tag_review() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	UPDATE tag_review_state SET revision=revision+1 WHERE singleton;
+	RETURN NULL;
+END;
+$$;
+CREATE CONSTRAINT TRIGGER tag_review_changed AFTER INSERT OR UPDATE OR DELETE ON media_embedding
+	DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION invalidate_tag_review();
+`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -158,5 +172,40 @@ WHERE t.name = 'v6-tag' AND e.media_id = 'valid-id'`).Scan(&statsMatch, &refitPe
 	}
 	if !statsMatch || !refitPending {
 		t.Fatalf("migrated tag state: statsMatch=%v refitPending=%v", statsMatch, refitPending)
+	}
+	var reviewTable, dirtyTable *string
+	if err := upgraded.QueryRow(ctx, `SELECT to_regclass('tag_review_state')::text, to_regclass('dirty_tag_statistics')::text`).Scan(&reviewTable, &dirtyTable); err != nil {
+		t.Fatal(err)
+	}
+	if reviewTable != nil {
+		t.Fatalf("legacy tag_review_state table still exists: %q", *reviewTable)
+	}
+	if dirtyTable == nil {
+		t.Fatalf("dirty_tag_statistics table missing after upgrade")
+	}
+
+	// Recreate the v8 queue with pending work and a stale aggregate.
+	if _, err := upgraded.Exec(ctx, `
+DROP TABLE dirty_tag_statistics;
+CREATE TABLE dirty_tag_statistics (tag_id bigint PRIMARY KEY REFERENCES tag(id) ON DELETE CASCADE);
+INSERT INTO dirty_tag_statistics SELECT id FROM tag WHERE name='v6-tag';
+UPDATE tag_statistics SET positive_sum=NULL;
+UPDATE schema_version SET version=8;`); err != nil {
+		t.Fatal(err)
+	}
+	cohortUpgrade, err := Open(ctx, &config.Config{PostgresDSN: isolatedDSN})
+	if err != nil {
+		t.Fatalf("v8 upgrade failed: %v", err)
+	}
+	defer cohortUpgrade.Close()
+	if err := cohortUpgrade.QueryRow(ctx, `
+SELECT s.positive_sum=e.value::vector, EXISTS (
+ SELECT FROM dirty_tag_statistics d
+ WHERE (d.tag_id,d.space_id,d.profile)=(s.tag_id,s.space_id,s.profile)
+)
+FROM tag_statistics s JOIN tag t ON t.id=s.tag_id
+JOIN media_embedding e ON e.space_id=s.space_id AND e.profile=s.profile
+WHERE t.name='v6-tag' AND e.media_id='valid-id'`).Scan(&statsMatch, &refitPending); err != nil || !statsMatch || !refitPending {
+		t.Fatalf("v8 upgrade lost statistics or pending work: statsMatch=%v pending=%v err=%v", statsMatch, refitPending, err)
 	}
 }

@@ -160,6 +160,9 @@ func TestMetadataExportImportRoundTrip(t *testing.T) {
 			t.Fatalf("round trip changed metadata: before=%+v after=%+v", before, after)
 		}
 		var count int
+		if _, err := db.SyncDirtyTagStatistics(ctx, pool); err != nil {
+			t.Fatal(err)
+		}
 		if err := pool.QueryRow(ctx, `SELECT negative_count FROM tag_statistics s JOIN tag t ON t.id=s.tag_id WHERE t.name=$1 AND profile='metadata-test'`, negative).Scan(&count); err != nil || count != 1 {
 			t.Fatalf("derived statistics: count=%d err=%v", count, err)
 		}
@@ -191,7 +194,10 @@ func TestMetadataExportImportRoundTrip(t *testing.T) {
 		t.Fatal("empty rejected list did not clear existing feedback")
 	}
 	var count int
-	if err := pool.QueryRow(ctx, `SELECT negative_count FROM tag_statistics s JOIN tag t ON t.id=s.tag_id WHERE t.name=$1 AND profile='metadata-test'`, negative).Scan(&count); err != nil || count != 0 {
+	if _, err := db.SyncDirtyTagStatistics(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT coalesce(sum(negative_count), 0)::bigint FROM tag_statistics s JOIN tag t ON t.id=s.tag_id WHERE t.name=$1 AND profile='metadata-test'`, negative).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("clearing feedback did not update statistics: count=%d err=%v", count, err)
 	}
 	importItems(3, http.StatusOK, metadataRecord{ID: id + "-missing", NegativeTags: []string{}})

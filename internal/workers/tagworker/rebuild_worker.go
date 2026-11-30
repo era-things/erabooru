@@ -10,6 +10,20 @@ import (
 	"github.com/riverqueue/river"
 )
 
+type SyncWorker struct {
+	river.WorkerDefaults[queue.SyncTagStatsArgs]
+	DB *pgxpool.Pool
+}
+
+func (*SyncWorker) Timeout(*river.Job[queue.SyncTagStatsArgs]) time.Duration {
+	return 5 * time.Minute
+}
+
+func (w *SyncWorker) Work(ctx context.Context, _ *river.Job[queue.SyncTagStatsArgs]) error {
+	_, err := db.SyncDirtyTagStatistics(ctx, w.DB)
+	return err
+}
+
 type RebuildWorker struct {
 	river.WorkerDefaults[queue.RebuildTagStatisticsArgs]
 	DB *pgxpool.Pool

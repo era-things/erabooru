@@ -4,9 +4,6 @@ import (
 	"context"
 	_ "embed"
 	"errors"
-	"fmt"
-	"slices"
-	"sort"
 
 	"era/booru/internal/tagmodel"
 
@@ -15,15 +12,14 @@ import (
 	pgvector "github.com/pgvector/pgvector-go"
 )
 
-// All source mutations share this lock. A rebuild takes it exclusively, so
-// readers retain the previous statistics while concurrent edits wait to commit.
-const tagStatisticsLock int64 = 731926481
+// Serialize background statistics publication, rebuilds, and classifier scheduling.
+const (
+	tagStatisticsWorkerLock int64 = 731926481
+	dirtyTagBatchSize             = 128
+)
 
 //go:embed tag_classifiers.sql
 var classifierSchema string
-
-//go:embed tag_review.sql
-var tagReviewSchema string
 
 var ErrInvalidTagFeedback = errors.New("invalid tag feedback")
 
@@ -34,7 +30,6 @@ CREATE TABLE IF NOT EXISTS media_negative_tag (
  tag_id bigint NOT NULL REFERENCES tag(id) ON DELETE CASCADE,
  PRIMARY KEY (media_id, tag_id)
 );
-CREATE INDEX IF NOT EXISTS media_negative_tag_tag_id_idx ON media_negative_tag(tag_id);
 CREATE TABLE IF NOT EXISTS tag_statistics (
  tag_id bigint NOT NULL REFERENCES tag(id) ON DELETE CASCADE,
  space_id text NOT NULL REFERENCES embedding_space(id),
@@ -56,9 +51,6 @@ INSERT INTO tag_statistics_state (singleton) VALUES (true) ON CONFLICT DO NOTHIN
 	if _, err := pool.Exec(ctx, classifierSchema); err != nil {
 		return err
 	}
-	if _, err := pool.Exec(ctx, tagReviewSchema); err != nil {
-		return err
-	}
 	return ensureTagStatisticsInitialized(ctx, pool)
 }
 
@@ -73,8 +65,8 @@ func ensureTagStatisticsInitialized(ctx context.Context, pool *pgxpool.Pool) err
 	return nil
 }
 
-// RebuildTagStatistics replaces derived data atomically. Source records are
-// never changed. Serializing writers avoids losing edits made during a rebuild.
+// RebuildTagStatistics replaces derived data atomically. Concurrent source
+// edits retain their dirty markers for a later sync.
 func RebuildTagStatistics(ctx context.Context, pool *pgxpool.Pool) error {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -88,7 +80,7 @@ func RebuildTagStatistics(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 func rebuildTagStatisticsTx(ctx context.Context, tx pgx.Tx) error {
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsLock); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsWorkerLock); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `
@@ -96,7 +88,10 @@ CREATE TEMP TABLE rebuilt_tag_statistics ON COMMIT DROP AS
 WITH examples AS (
  SELECT media_id, tag_id, true AS positive FROM media_tag
  UNION ALL
- SELECT media_id, tag_id, false AS positive FROM media_negative_tag
+ SELECT mn.media_id, mn.tag_id, false AS positive FROM media_negative_tag mn
+ WHERE NOT EXISTS (
+  SELECT 1 FROM media_tag mt WHERE mt.media_id=mn.media_id AND mt.tag_id=mn.tag_id
+ )
 )
 SELECT x.tag_id, e.space_id,
  sum(e.value::vector(768)) FILTER (WHERE x.positive) AS positive_sum,
@@ -116,125 +111,227 @@ UPDATE tag_statistics_state SET initialized=true, rebuilt_at=now();`)
 	return nil
 }
 
-type tagExampleKey struct {
-	tagID    int64
-	space    string
-	profile  string
-	positive bool
+type tagStatisticsKey struct {
+	tagID   int64
+	space   string
+	profile string
 }
-type tagExamples map[tagExampleKey][]float32
 
-func readTagExamplesTx(ctx context.Context, tx pgx.Tx, mediaID string) (tagExamples, error) {
+func mediaTagExamplesTx(ctx context.Context, tx pgx.Tx, mediaID string) (map[tagStatisticsKey]bool, error) {
 	rows, err := tx.Query(ctx, `WITH examples AS (
  SELECT tag_id, true AS positive FROM media_tag WHERE media_id=$1
- UNION ALL SELECT tag_id, false AS positive FROM media_negative_tag WHERE media_id=$1
+ UNION ALL
+ SELECT tag_id, false FROM media_negative_tag n WHERE media_id=$1
+ AND NOT EXISTS (SELECT FROM media_tag p WHERE p.media_id=n.media_id AND p.tag_id=n.tag_id)
 )
-SELECT x.tag_id, e.space_id, x.positive, e.profile, e.value
+SELECT x.tag_id, e.space_id, e.profile, x.positive
 FROM examples x JOIN tag t ON t.id=x.tag_id
-JOIN media_embedding e ON e.media_id=$1 AND e.status='ready' AND e.value IS NOT NULL
-WHERE t.name <> 'tagme' AND l2_norm(e.value)>0`, mediaID)
+JOIN media_embedding e ON e.media_id=$1
+WHERE t.name<>'tagme' AND e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0`, mediaID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := tagExamples{}
+	examples := make(map[tagStatisticsKey]bool)
 	for rows.Next() {
-		var key tagExampleKey
-		var value pgvector.HalfVector
-		if err := rows.Scan(&key.tagID, &key.space, &key.positive, &key.profile, &value); err != nil {
+		var key tagStatisticsKey
+		var positive bool
+		if err := rows.Scan(&key.tagID, &key.space, &key.profile, &positive); err != nil {
 			return nil, err
 		}
-		out[key] = value.Slice()
+		examples[key] = positive
 	}
-	return out, rows.Err()
+	return examples, rows.Err()
 }
 
-// withTagStatisticsTx is the single hook for tag edits, feedback, embedding
-// changes and deletion. Comparing final states makes repeated edits idempotent.
-func withTagStatisticsTx(ctx context.Context, tx pgx.Tx, mediaID string, mutate func() error) error {
+const insertDirtyTagStatistics = `INSERT INTO dirty_tag_statistics (tag_id, space_id, profile) `
+const updateDirtyTagStatistics = `
+ON CONFLICT (tag_id, space_id, profile) DO UPDATE SET revision=dirty_tag_statistics.revision+1`
+
+func markDirtyEmbeddingTagsTx(ctx context.Context, tx pgx.Tx, mediaID, space, profile string) error {
+	_, err := tx.Exec(ctx, insertDirtyTagStatistics+`
+SELECT t.id, $2, $3 FROM (
+ SELECT tag_id FROM media_tag WHERE media_id=$1
+ UNION
+ SELECT tag_id FROM media_negative_tag WHERE media_id=$1
+) x JOIN tag t ON t.id=x.tag_id
+WHERE t.name<>'tagme'
+ORDER BY t.id`+updateDirtyTagStatistics, mediaID, space, profile)
+	return err
+}
+
+func withDirtyMediaTagsTx(ctx context.Context, tx pgx.Tx, mediaID string, mutate func() error) error {
 	if err := LockMediaTx(ctx, tx, mediaID); err != nil {
 		return err
 	}
-	before, err := readTagExamplesTx(ctx, tx, mediaID)
+	before, err := mediaTagExamplesTx(ctx, tx, mediaID)
 	if err != nil {
 		return err
 	}
 	if err := mutate(); err != nil {
 		return err
 	}
-	after, err := readTagExamplesTx(ctx, tx, mediaID)
+	after, err := mediaTagExamplesTx(ctx, tx, mediaID)
 	if err != nil {
 		return err
 	}
-	return updateTagStatisticsTx(ctx, tx, before, after)
+	var tagIDs []int64
+	var spaces, profiles []string
+	add := func(key tagStatisticsKey) {
+		tagIDs = append(tagIDs, key.tagID)
+		spaces = append(spaces, key.space)
+		profiles = append(profiles, key.profile)
+	}
+	for key, positive := range before {
+		if next, exists := after[key]; !exists || positive != next {
+			add(key)
+		}
+	}
+	for key := range after {
+		if _, exists := before[key]; !exists {
+			add(key)
+		}
+	}
+	if len(tagIDs) == 0 {
+		return nil
+	}
+	_, err = tx.Exec(ctx, insertDirtyTagStatistics+`
+SELECT d.tag_id, d.space_id, d.profile
+FROM unnest($1::bigint[], $2::text[], $3::text[]) d(tag_id, space_id, profile)
+ORDER BY d.tag_id, d.space_id, d.profile`+updateDirtyTagStatistics, tagIDs, spaces, profiles)
+	return err
 }
 
-func updateTagStatisticsTx(ctx context.Context, tx pgx.Tx, before, after tagExamples) error {
-	keys := make([]tagExampleKey, 0, len(before)+len(after))
-	for k := range before {
-		keys = append(keys, k)
+// SyncDirtyTagStatistics recomputes dirty aggregates in batches until no more
+// work can be published, returning the number of synced tag cohorts.
+func SyncDirtyTagStatistics(ctx context.Context, pool *pgxpool.Pool) (int, error) {
+	if err := ensureTagStatisticsInitialized(ctx, pool); err != nil {
+		return 0, err
 	}
-	for k := range after {
-		if _, ok := before[k]; !ok {
-			keys = append(keys, k)
-		}
-	}
-	// Every writer acquires aggregate rows in the same order.
-	sort.Slice(keys, func(i, j int) bool {
-		a, b := keys[i], keys[j]
-		if a.tagID != b.tagID {
-			return a.tagID < b.tagID
-		}
-		if a.space != b.space {
-			return a.space < b.space
-		}
-		if a.profile != b.profile {
-			return a.profile < b.profile
-		}
-		return !a.positive && b.positive
-	})
-	for _, k := range keys {
-		old, next := before[k], after[k]
-		if slices.Equal(old, next) {
-			continue
-		}
-		if k.space == DefaultEmbeddingSpace && k.profile != "" {
-			if _, err := tx.Exec(ctx, dirtyClassifierSQL, k.tagID, k.space, k.profile); err != nil {
-				return err
-			}
-		}
-		for _, change := range []struct {
-			value []float32
-			count int64
-		}{{old, -1}, {next, 1}} {
-			if len(change.value) == 0 {
-				continue
-			}
-			// The media may have been deleted, but its tag and statistics still exist.
-			// Dimensions belong to an embedding space and must not change in place.
-			column, countColumn := "negative_sum", "negative_count"
-			if k.positive {
-				column, countColumn = "positive_sum", "positive_count"
-			}
-			if change.count > 0 {
-				_, err := tx.Exec(ctx, fmt.Sprintf(`INSERT INTO tag_statistics (tag_id,space_id,profile,%s,%s)
-VALUES ($1,$2,$4,$3,1) ON CONFLICT (tag_id,space_id,profile) DO UPDATE SET
-%s=COALESCE(tag_statistics.%s + EXCLUDED.%s, EXCLUDED.%s),
-%s=tag_statistics.%s+1`, column, countColumn, column, column, column, column, countColumn, countColumn), k.tagID, k.space, pgvector.NewVector(change.value), k.profile)
-				if err != nil {
-					return err
-				}
-			} else {
-				_, err := tx.Exec(ctx, fmt.Sprintf(`UPDATE tag_statistics SET
-%s=CASE WHEN %s=1 THEN NULL ELSE %s-$3 END, %s=%s-1
-WHERE tag_id=$1 AND space_id=$2 AND profile=$4`, column, countColumn, column, countColumn, countColumn), k.tagID, k.space, pgvector.NewVector(change.value), k.profile)
-				if err != nil {
-					return err
-				}
-			}
+	total := 0
+	for {
+		synced, err := syncDirtyTagBatch(ctx, pool, dirtyTagBatchSize)
+		total += synced
+		if err != nil || synced == 0 {
+			return total, err
 		}
 	}
-	return nil
+}
+
+func syncDirtyTagBatch(ctx context.Context, pool *pgxpool.Pool, limit int) (int, error) {
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsWorkerLock); err != nil {
+		return 0, err
+	}
+	var pending bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM dirty_tag_statistics)`).Scan(&pending); err != nil || !pending {
+		return 0, err
+	}
+	if err := computeDirtyTagBatch(ctx, tx, limit); err != nil {
+		return 0, err
+	}
+	synced, err := publishDirtyTagBatch(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return synced, nil
+}
+
+// Capture versions and source rows in the same statement snapshot. Writers can
+// update dirty rows while the database scans and aggregates the embeddings.
+func computeDirtyTagBatch(ctx context.Context, tx pgx.Tx, limit int) error {
+	_, err := tx.Exec(ctx, `CREATE TEMP TABLE pending_tag_statistics ON COMMIT DROP AS
+WITH pending AS MATERIALIZED (
+ SELECT tag_id, space_id, profile, revision FROM dirty_tag_statistics
+ ORDER BY tag_id, space_id, profile LIMIT $1
+),
+examples AS (
+ SELECT d.tag_id, d.space_id, d.profile, p.media_id, true AS positive
+ FROM pending d JOIN media_tag p USING (tag_id)
+ UNION ALL
+ SELECT d.tag_id, d.space_id, d.profile, n.media_id, false AS positive
+ FROM pending d JOIN media_negative_tag n USING (tag_id)
+ WHERE NOT EXISTS (SELECT FROM media_tag p WHERE p.media_id=n.media_id AND p.tag_id=n.tag_id)
+),
+computed AS (
+ SELECT x.tag_id, x.space_id, x.profile,
+  sum(e.value::vector(768)) FILTER (WHERE x.positive) AS positive_sum,
+  count(*) FILTER (WHERE x.positive) AS positive_count,
+  sum(e.value::vector(768)) FILTER (WHERE NOT x.positive) AS negative_sum,
+  count(*) FILTER (WHERE NOT x.positive) AS negative_count
+ FROM examples x
+ JOIN media_embedding e USING (media_id, space_id, profile)
+ WHERE e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0
+ GROUP BY x.tag_id, x.space_id, x.profile
+)
+SELECT d.tag_id, d.space_id, d.profile, d.revision,
+ c.positive_sum, coalesce(c.positive_count, 0) AS positive_count,
+ c.negative_sum, coalesce(c.negative_count, 0) AS negative_count
+FROM pending d LEFT JOIN computed c USING (tag_id, space_id, profile)`, limit)
+	return err
+}
+
+func publishDirtyTagBatch(ctx context.Context, tx pgx.Tx) (int, error) {
+	var synced int
+	err := tx.QueryRow(ctx, `WITH publishable AS MATERIALIZED (
+ SELECT d.tag_id, d.space_id, d.profile
+ FROM dirty_tag_statistics d JOIN pending_tag_statistics p USING (tag_id, space_id, profile, revision)
+ ORDER BY d.tag_id, d.space_id, d.profile
+ FOR UPDATE OF d SKIP LOCKED
+),
+consumed AS (
+ DELETE FROM dirty_tag_statistics d USING publishable p
+ WHERE (d.tag_id, d.space_id, d.profile)=(p.tag_id, p.space_id, p.profile)
+ RETURNING d.tag_id, d.space_id, d.profile
+),
+computed AS MATERIALIZED (
+ SELECT p.* FROM pending_tag_statistics p JOIN consumed USING (tag_id, space_id, profile)
+),
+deleted AS (
+ DELETE FROM tag_statistics s USING computed c
+ WHERE (s.tag_id, s.space_id, s.profile)=(c.tag_id, c.space_id, c.profile)
+ AND c.positive_count=0 AND c.negative_count=0
+),
+upserted AS (
+ INSERT INTO tag_statistics (tag_id, space_id, profile, positive_sum, positive_count, negative_sum, negative_count)
+ SELECT tag_id, space_id, profile, positive_sum, positive_count, negative_sum, negative_count
+ FROM computed WHERE positive_count>0 OR negative_count>0
+ ON CONFLICT (tag_id, space_id, profile) DO UPDATE SET
+  positive_sum=EXCLUDED.positive_sum,
+  positive_count=EXCLUDED.positive_count,
+  negative_sum=EXCLUDED.negative_sum,
+  negative_count=EXCLUDED.negative_count
+ WHERE tag_statistics.positive_count IS DISTINCT FROM EXCLUDED.positive_count
+  OR tag_statistics.negative_count IS DISTINCT FROM EXCLUDED.negative_count
+  OR tag_statistics.positive_sum IS DISTINCT FROM EXCLUDED.positive_sum
+  OR tag_statistics.negative_sum IS DISTINCT FROM EXCLUDED.negative_sum
+),
+cleared_classifiers AS (
+ UPDATE tag_classifier c
+ SET revision=c.revision+1, processed=c.revision+1, weights=NULL, bias=0, model_version=0, last_error=NULL
+ FROM computed p
+ WHERE (c.tag_id, c.space_id, c.profile)=(p.tag_id, p.space_id, p.profile)
+  AND p.positive_count < $2
+  AND (c.processed < c.revision OR c.weights IS NOT NULL OR c.model_version <> 0 OR c.last_error IS NOT NULL)
+),
+queued_classifiers AS (
+ INSERT INTO tag_classifier (tag_id, space_id, profile, due_at)
+ SELECT tag_id, space_id, profile, now() + interval '10 seconds'
+ FROM computed WHERE space_id=$1 AND profile<>'' AND positive_count >= $2
+ ON CONFLICT (tag_id, space_id, profile) DO UPDATE SET
+  revision=tag_classifier.revision+1,
+  due_at=EXCLUDED.due_at,
+  last_error=NULL
+)
+SELECT count(*) FROM consumed`, DefaultEmbeddingSpace, tagmodel.MinimumPositives).Scan(&synced)
+	return synced, err
 }
 
 // SetTagFeedback accepts one tag without overwriting concurrent edits to others.
@@ -248,33 +345,59 @@ func SetTagFeedback(ctx context.Context, pool *pgxpool.Pool, mediaID, name, acti
 		return err
 	}
 	defer tx.Rollback(ctx)
-	err = withTagStatisticsTx(ctx, tx, mediaID, func() error {
-		exists, err := MediaExists(ctx, tx, mediaID)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			return pgx.ErrNoRows
-		}
-		var tagID int64
-		if err := tx.QueryRow(ctx, `SELECT id FROM tag WHERE name=$1`, name).Scan(&tagID); err != nil {
-			return err
-		}
+	if err := LockMediaTx(ctx, tx, mediaID); err != nil {
+		return err
+	}
+	exists, err := MediaExists(ctx, tx, mediaID)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return pgx.ErrNoRows
+	}
+	var tagID int64
+	var positive, negative bool
+	if err := tx.QueryRow(ctx, `SELECT t.id,
+ EXISTS (SELECT FROM media_tag WHERE media_id=$2 AND tag_id=t.id),
+ EXISTS (SELECT FROM media_negative_tag WHERE media_id=$2 AND tag_id=t.id)
+FROM tag t WHERE t.name=$1`, name, mediaID).Scan(&tagID, &positive, &negative); err != nil {
+		return err
+	}
+	if negative && action != "reject" {
 		if _, err := tx.Exec(ctx, `DELETE FROM media_negative_tag WHERE media_id=$1 AND tag_id=$2`, mediaID, tagID); err != nil {
 			return err
 		}
-		if action == "accept" {
+	}
+	var changed bool
+	switch action {
+	case "accept":
+		changed = !positive
+		if changed {
 			_, err = tx.Exec(ctx, `INSERT INTO media_tag VALUES ($1,$2) ON CONFLICT DO NOTHING`, mediaID, tagID)
-		} else if action == "reject" {
-			if _, err = tx.Exec(ctx, `DELETE FROM media_tag WHERE media_id=$1 AND tag_id=$2`, mediaID, tagID); err != nil {
+		}
+	case "reject":
+		changed = positive || !negative
+		if positive {
+			if _, err := tx.Exec(ctx, `DELETE FROM media_tag WHERE media_id=$1 AND tag_id=$2`, mediaID, tagID); err != nil {
 				return err
 			}
+		}
+		if !negative {
 			_, err = tx.Exec(ctx, `INSERT INTO media_negative_tag VALUES ($1,$2) ON CONFLICT DO NOTHING`, mediaID, tagID)
 		}
-		return err
-	})
+	case "clear":
+		changed = negative && !positive
+	}
 	if err != nil {
 		return err
+	}
+	if changed {
+		if _, err := tx.Exec(ctx, insertDirtyTagStatistics+`
+SELECT $2::bigint, e.space_id, e.profile FROM media_embedding e
+WHERE e.media_id=$1 AND e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0
+ORDER BY e.space_id, e.profile`+updateDirtyTagStatistics, mediaID, tagID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }

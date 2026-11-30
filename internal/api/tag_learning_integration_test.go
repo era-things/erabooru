@@ -83,7 +83,11 @@ func TestTagLearningEndpoints(t *testing.T) {
 	if err := db.SetMediaTags(ctx, pool, ids[0], []string{tag}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.SyncDirtyTagStatistics(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
 	workers := river.NewWorkers()
+	river.AddWorker(workers, &tagworker.SyncWorker{DB: pool})
 	river.AddWorker(workers, &tagworker.FitWorker{DB: pool})
 	river.AddWorker(workers, &tagworker.RebuildWorker{DB: pool})
 	client, err := queue.NewClient(ctx, pool, workers, 1, 1)
@@ -216,6 +220,9 @@ func TestTagLearningEndpoints(t *testing.T) {
 	if err := deleteTx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.SyncDirtyTagStatistics(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
 	review(2, 0)
 	request(http.MethodGet, "/api/media/not-an-id/tag-recommendations", "", http.StatusBadRequest)
 	request(http.MethodGet, "/api/media/00000000000000000000000000000000/tag-recommendations", "", http.StatusNotFound)
@@ -246,6 +253,23 @@ func TestTagLearningEndpoints(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("rebuild did not complete: %s", res.Body.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	request(http.MethodPost, "/api/media/"+ids[0]+"/tag-feedback", fmt.Sprintf(`{"tag":%q,"action":"reject"}`, tag), http.StatusNoContent)
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		var positive, negative int64
+		if err := pool.QueryRow(ctx, `SELECT positive_count, negative_count FROM tag_statistics s
+JOIN tag t ON t.id=s.tag_id WHERE t.name=$1 AND s.profile=$2`, tag, profile).Scan(&positive, &negative); err != nil {
+			t.Fatal(err)
+		}
+		if positive == 1 && negative == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("periodic sync did not apply feedback: positive=%d negative=%d", positive, negative)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

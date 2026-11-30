@@ -2,7 +2,10 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"time"
 
 	"era/booru/internal/tagmodel"
@@ -17,11 +20,6 @@ func embeddingProfile(profile []string) string {
 	}
 	return ""
 }
-
-const dirtyClassifierSQL = `INSERT INTO tag_classifier(tag_id,space_id,profile,due_at)
- VALUES($1,$2,$3,now()+interval '3 seconds')
- ON CONFLICT(tag_id,space_id,profile) DO UPDATE SET revision=tag_classifier.revision+1,
- due_at=excluded.due_at,last_error=NULL`
 
 // Seed new models and refresh the contrast pool at most once every six hours.
 // A manual rebuild also captures its target revisions in this transaction.
@@ -49,7 +47,7 @@ func RefreshClassifierPool(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM classifier_pool_dirty) AND pool_refreshed_at <= now()-interval '6 hours' FROM tag_statistics_state`).Scan(&due); err != nil || !due {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsLock); err != nil {
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsWorkerLock); err != nil {
 		return err
 	}
 	res, err := tx.Exec(ctx, `UPDATE tag_statistics_state SET pool_refreshed_at=now()
@@ -72,8 +70,8 @@ func BeginClassifierRebuild(ctx context.Context, pool *pgxpool.Pool, id int64, l
 		return err
 	}
 	defer tx.Rollback(ctx)
-	// Acquire locks in the same order as source writers.
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsLock); err != nil {
+	// Serialize the rebuild with incremental statistics publication.
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsWorkerLock); err != nil {
 		return err
 	}
 	var started bool
@@ -81,6 +79,11 @@ func BeginClassifierRebuild(ctx context.Context, pool *pgxpool.Pool, id int64, l
 		return err
 	}
 	if legacyProfile != "" {
+		// Serialize profile changes with tag edits so each dirty marker points
+		// to the profile the edit actually changed.
+		if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, legacyProfileLock); err != nil {
+			return err
+		}
 		if _, err = tx.Exec(ctx, `UPDATE media_embedding SET profile=$1 WHERE profile='' AND space_id='vision' AND status='ready' AND value IS NOT NULL`, legacyProfile); err != nil {
 			return err
 		}
@@ -114,6 +117,11 @@ type classifierSnapshot struct {
 	initial         []float64
 }
 
+func weakSampleCursor(tagID int64, profile string) string {
+	sum := sha256.Sum256(fmt.Appendf(nil, "%d:%s", tagID, profile))
+	return hex.EncodeToString(sum[:16])
+}
+
 func (s *classifierSnapshot) read(ctx context.Context, tx pgx.Tx, rebuild bool) error {
 	var prev *pgvector.Vector
 	var bias *float64
@@ -133,22 +141,36 @@ func (s *classifierSnapshot) read(ctx context.Context, tx pgx.Tx, rebuild bool) 
 		}
 		s.initial = append(s.initial, *bias)
 	}
-	// Content-addressed media IDs give a reproducible ordering independent of any
-	// classifier. Scan the profile index until enough unlabeled examples qualify.
+	// Deterministic tag-seeded wrap-around seek over the profile index gives each
+	// tag a distinct, reproducible unlabeled contrast sample without sorting all rows.
 	rows, err := tx.Query(ctx, `WITH confirmed AS (
  SELECT media_id,0 AS source FROM media_tag WHERE tag_id=$1
- UNION ALL SELECT media_id,1 FROM media_negative_tag WHERE tag_id=$1
- ), weak AS (
+ UNION ALL SELECT n.media_id,1 FROM media_negative_tag n WHERE n.tag_id=$1
+ AND NOT EXISTS (SELECT FROM media_tag p WHERE p.media_id=n.media_id AND p.tag_id=n.tag_id)
+ ), weak_head AS (
  SELECT e.media_id,2 AS source FROM media_embedding e
  WHERE e.space_id=$2 AND e.profile=$3 AND e.status='ready' AND e.value IS NOT NULL
- AND l2_norm(e.value)>0
+ AND l2_norm(e.value)>0 AND e.media_id >= $5
  AND NOT EXISTS(SELECT FROM confirmed c WHERE c.media_id=e.media_id)
  ORDER BY e.media_id LIMIT $4
+ ), weak_tail AS (
+ SELECT e.media_id,2 AS source FROM media_embedding e
+ WHERE e.space_id=$2 AND e.profile=$3 AND e.status='ready' AND e.value IS NOT NULL
+ AND l2_norm(e.value)>0 AND e.media_id < $5
+ AND NOT EXISTS(SELECT FROM confirmed c WHERE c.media_id=e.media_id)
+ ORDER BY e.media_id LIMIT $4
+ ), weak AS (
+ SELECT media_id, source FROM (
+  SELECT media_id, source, 0 AS part FROM weak_head
+  UNION ALL
+  SELECT media_id, source, 1 AS part FROM weak_tail
+ ) w
+ ORDER BY part, media_id LIMIT $4
  )
  SELECT x.source,e.value FROM (SELECT * FROM confirmed UNION ALL SELECT * FROM weak) x
  JOIN media_embedding e ON e.media_id=x.media_id AND e.space_id=$2 AND e.profile=$3
  WHERE e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0
- ORDER BY x.source,x.media_id`, s.tagID, DefaultEmbeddingSpace, s.profile, min(tagmodel.WeakLimit, 4*count))
+ ORDER BY x.source,x.media_id`, s.tagID, DefaultEmbeddingSpace, s.profile, min(tagmodel.WeakLimit, 4*count), weakSampleCursor(s.tagID, s.profile))
 	if err != nil {
 		return err
 	}
@@ -187,7 +209,6 @@ func FitNextClassifier(ctx context.Context, pool *pgxpool.Pool, rebuild bool) (b
 		}
 	}()
 	var s classifierSnapshot
-	defer s.data.Close()
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return false, err

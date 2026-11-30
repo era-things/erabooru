@@ -2,16 +2,17 @@ package db
 
 import (
 	"context"
+
 	"github.com/jackc/pgx/v5"
 )
+
+// Only an explicit legacy profile assignment takes this lock exclusively.
+const legacyProfileLock int64 = 731926483
 
 // LockMediaTx serializes publication, deletion, repair, and preview installation
 // for one content ID, including when no media row exists yet.
 func LockMediaTx(ctx context.Context, tx pgx.Tx, id string) error {
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, tagStatisticsLock); err != nil {
-		return err
-	}
-	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, id)
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1), pg_advisory_xact_lock(hashtextextended($2, 0))`, legacyProfileLock, id)
 	return err
 }
 
@@ -25,7 +26,7 @@ func IsDeletedTx(ctx context.Context, tx pgx.Tx, id string) (bool, error) {
 // after cleanup; only an intentional upload may remove it.
 func MarkDeletedTx(ctx context.Context, tx pgx.Tx, id string) (string, error) {
 	var generation string
-	err := withTagStatisticsTx(ctx, tx, id, func() error {
+	err := withDirtyMediaTagsTx(ctx, tx, id, func() error {
 		err := tx.QueryRow(ctx, `INSERT INTO deleted_media (id, generation)
 SELECT id, generation FROM media WHERE id=$1
 ON CONFLICT (id) DO UPDATE SET generation=EXCLUDED.generation, cleaned_at=NULL
