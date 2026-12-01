@@ -1,16 +1,3 @@
 :80 {
-    handle /api/* {
-        reverse_proxy app:8080
-    }
-
-    handle /files/* {
-        header Cache-Control "public, max-age=604800, immutable"
-        reverse_proxy app:8080
-    }
-
-    handle /* {
-        reverse_proxy app:8080
-    }
-
-    respond "Not Found" 404
+    reverse_proxy app:8080
 }

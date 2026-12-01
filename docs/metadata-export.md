@@ -28,12 +28,22 @@ are updated and affected classifiers marked for retraining through the ordinary
 metadata-edit hooks; importing derived data is unnecessary. Repeating an import
 does not duplicate feedback or its statistical contribution.
 
+When rebuilding a library from originals, let the queued ingestion jobs finish
+before restoring an archive. Ingestion sets up the initial upload date and
+`tagme` marker.
+
 Versions 1 and 2 remain readable, including their date-only values. These older
 archives do not replace existing rejected feedback or filenames; assigning a
 positive tag still clears any contradictory rejection. Version 3 rejects missing
 rejection lists, contradictory positive/negative tags, malformed dates, and
 duplicate date names. Unsupported versions are rejected.
 
-Each record is atomic, rather than the entire archive: if a later record is
-invalid or the stream is damaged, earlier records may already have been restored.
-Correct the archive and retry it to finish the import.
+Restore commits validated chunks of up to 250 records. If a later record is
+invalid or the stream is damaged, the response and Settings report how many
+matching records were already committed. Correct the archive and retry it to
+finish the import.
+
+The default import limits are 64 MiB compressed and 512 MiB expanded. Set
+`METADATA_IMPORT_COMPRESSED_MIB` and `METADATA_IMPORT_EXPANDED_MIB` on the app
+service to restore a larger archive. A download interrupted during export has
+an incomplete gzip stream and should be downloaded again before importing.

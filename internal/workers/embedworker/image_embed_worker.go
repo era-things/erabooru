@@ -36,6 +36,9 @@ type ImageEmbedWorker struct {
 }
 
 func (w *ImageEmbedWorker) Work(ctx context.Context, job *river.Job[queue.EmbedArgs]) (retErr error) {
+	if !embed.Ready() {
+		return river.JobSnooze(5 * time.Second)
+	}
 	timings := job.Args.Timings
 	if timings.Started.IsZero() {
 		timings.Started = time.Now()
@@ -66,7 +69,7 @@ func (w *ImageEmbedWorker) Work(ctx context.Context, job *river.Job[queue.EmbedA
 		}
 	}()
 
-	media, err := db.GetMedia(ctx, w.DB, job.Args.Key)
+	media, err := db.GetMediaEmbedTarget(ctx, w.DB, job.Args.Key)
 	if errors.Is(err, pgx.ErrNoRows) {
 		log.Printf("Media metadata missing for %s: %v", job.Args.Key, err)
 		return river.JobCancel(fmt.Errorf("media %s not found: %w", job.Args.Key, err))

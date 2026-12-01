@@ -43,8 +43,8 @@ CREATE TABLE IF NOT EXISTS classifier_pool_dirty (
 
 DO $$
 BEGIN
- IF to_regclass('dirty_tag_statistics') IS NOT NULL AND NOT EXISTS (
-  SELECT FROM pg_attribute WHERE attrelid=to_regclass('dirty_tag_statistics') AND attname='profile' AND NOT attisdropped
+ IF to_regclass(format('%I.dirty_tag_statistics', current_schema())) IS NOT NULL AND NOT EXISTS (
+  SELECT FROM pg_attribute WHERE attrelid=to_regclass(format('%I.dirty_tag_statistics', current_schema())) AND attname='profile' AND NOT attisdropped
  ) THEN
   CREATE TEMP TABLE legacy_dirty_tags ON COMMIT DROP AS SELECT tag_id FROM dirty_tag_statistics;
   DROP TABLE dirty_tag_statistics;

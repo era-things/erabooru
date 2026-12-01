@@ -122,18 +122,33 @@ export async function uploadMedia(file: File): Promise<{ id: string; existed: bo
 	return handleJson(res);
 }
 
-export async function regenerateReverseIndex(): Promise<void> {
-	const res = await fetch(`${apiBase}/admin/regenerate`, { method: 'POST' });
-	if (!res.ok) throw new Error(`HTTP ${res.status}`);
+export interface RepairScan {
+	job_id: number;
+	state:
+		| 'available'
+		| 'pending'
+		| 'running'
+		| 'retryable'
+		| 'scheduled'
+		| 'completed'
+		| 'cancelled'
+		| 'discarded';
+	result?: { processing_jobs: number; embedding_jobs: number; cleanup_jobs: number } | null;
 }
 
-export async function downloadMediaTags(): Promise<Blob> {
-	const res = await fetch(`${apiBase}/admin/export-tags`);
-	if (!res.ok) throw new Error(`HTTP ${res.status}`);
-	return res.blob();
+export async function startMediaRepair(signal: AbortSignal): Promise<RepairScan> {
+	const res = await fetch(`${apiBase}/admin/regenerate`, { method: 'POST', signal });
+	return handleJson(res);
 }
 
-export async function importMediaTags(file: File): Promise<void> {
+export async function fetchMediaRepair(id: number, signal: AbortSignal): Promise<RepairScan> {
+	const res = await fetch(`${apiBase}/admin/regenerate/${id}`, { signal });
+	return handleJson(res);
+}
+
+export const metadataExportURL = `${apiBase}/admin/export-tags`;
+
+export async function importMediaTags(file: File): Promise<number> {
 	const res = await fetch(`${apiBase}/admin/import-tags`, {
 		method: 'POST',
 		headers: {
@@ -142,7 +157,14 @@ export async function importMediaTags(file: File): Promise<void> {
 		},
 		body: file
 	});
-	if (!res.ok) throw new Error(`HTTP ${res.status}`);
+	const payload: { error?: string; records_restored: number } = await res.json();
+	if (!res.ok) {
+		throw new ApiError(
+			res.status,
+			`${payload.error ?? res.statusText}. Records restored before the error: ${payload.records_restored}.`
+		);
+	}
+	return payload.records_restored;
 }
 
 export async function fetchTags(): Promise<TagCount[]> {

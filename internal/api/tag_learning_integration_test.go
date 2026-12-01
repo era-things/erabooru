@@ -42,7 +42,7 @@ func TestTagLearningEndpoints(t *testing.T) {
 		if i == 2 {
 			v[0], v[1] = 0.6, 0.8
 		}
-		id, err := newGeneration()
+		id, err := db.NewMediaGeneration()
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -31,7 +31,7 @@ func NewClient(t testing.TB, httpClient *http.Client, baseURL string) *ErabooruC
 	return &ErabooruClient{t: t, client: httpClient, baseURL: strings.TrimRight(baseURL, "/")}
 }
 
-// WaitForMedia polls until the media item becomes available.
+// WaitForMedia polls until ingestion finishes and default metadata is present.
 func (c *ErabooruClient) WaitForMedia(id string, timeout time.Duration) {
 	c.t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -39,10 +39,25 @@ func (c *ErabooruClient) WaitForMedia(id string, timeout time.Duration) {
 	for time.Now().Before(deadline) {
 		resp, err := c.client.Get(url)
 		if err == nil && resp.StatusCode == http.StatusOK {
+			var media struct {
+				Status string  `json:"status"`
+				Error  *string `json:"error"`
+			}
+			err := json.NewDecoder(resp.Body).Decode(&media)
 			resp.Body.Close()
-			return
-		}
-		if resp != nil {
+			if err != nil {
+				c.t.Fatalf("decode media %s: %v", id, err)
+			}
+			switch media.Status {
+			case "ready":
+				return
+			case "failed":
+				if media.Error != nil {
+					c.t.Fatalf("ingest media %s: %s", id, *media.Error)
+				}
+				c.t.Fatalf("ingest media %s failed", id)
+			}
+		} else if resp != nil {
 			resp.Body.Close()
 		}
 		time.Sleep(600 * time.Millisecond)
@@ -95,7 +110,7 @@ func (c *ErabooruClient) UploadAndWait(ctx context.Context, path string) string 
 		c.t.Fatalf("decode upload response: %v", err)
 	}
 	resp.Body.Close()
-	c.WaitForMedia(result.ID, 10*time.Second)
+	c.WaitForMedia(result.ID, 30*time.Second)
 	return result.ID
 }
 

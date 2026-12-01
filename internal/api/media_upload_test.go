@@ -97,7 +97,7 @@ func TestUploadRejectsExtraPartsWithoutLeavingOriginal(t *testing.T) {
 		t.Fatalf("extra part accepted: %d", response.Code)
 	}
 	count := 0
-	if err := store.WalkOriginals(func(string) error { count++; return nil }); err != nil || count != 0 {
+	if err := store.WalkOriginals(t.Context(), func(string) error { count++; return nil }); err != nil || count != 0 {
 		t.Fatalf("invalid upload left originals: %d %v", count, err)
 	}
 }

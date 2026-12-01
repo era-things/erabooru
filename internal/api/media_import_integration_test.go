@@ -71,7 +71,7 @@ func TestMediaImportLifecycle(t *testing.T) {
 		t.Fatalf("extra part accepted: %d %s", response.Code, response.Body)
 	}
 	count := 0
-	if err := store.WalkOriginals(func(string) error { count++; return nil }); err != nil || count != 0 {
+	if err := store.WalkOriginals(ctx, func(string) error { count++; return nil }); err != nil || count != 0 {
 		t.Fatal("invalid import left a file", err)
 	}
 	response := upload(metadata, false)

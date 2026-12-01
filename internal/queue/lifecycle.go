@@ -17,6 +17,8 @@ func HasActiveJobTx(ctx context.Context, tx pgx.Tx, args river.JobArgs) (bool, e
 		identity = map[string]string{"key": a.Key, "generation": a.Generation}
 	case EmbedArgs:
 		identity = map[string]string{"key": a.Key, "generation": a.Generation, "space": a.Space}
+	case CleanupArgs:
+		identity = map[string]string{"key": a.Key, "generation": a.Generation}
 	default:
 		panic("unsupported lifecycle job")
 	}

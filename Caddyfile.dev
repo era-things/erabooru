@@ -1,10 +1,10 @@
 :80 {
-    handle /api/* {
+    @backend path /api/* /health /ready
+    handle @backend {
         reverse_proxy app:8080
     }
 
     handle /files/* {
-        header Cache-Control "no-cache, no-store, must-revalidate"
         reverse_proxy app:8080
     }
 

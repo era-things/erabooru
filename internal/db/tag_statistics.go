@@ -23,37 +23,6 @@ var classifierSchema string
 
 var ErrInvalidTagFeedback = errors.New("invalid tag feedback")
 
-func migrateTagStatistics(ctx context.Context, pool *pgxpool.Pool) error {
-	_, err := pool.Exec(ctx, `
-CREATE TABLE IF NOT EXISTS media_negative_tag (
- media_id text NOT NULL REFERENCES media(id) ON DELETE CASCADE,
- tag_id bigint NOT NULL REFERENCES tag(id) ON DELETE CASCADE,
- PRIMARY KEY (media_id, tag_id)
-);
-CREATE TABLE IF NOT EXISTS tag_statistics (
- tag_id bigint NOT NULL REFERENCES tag(id) ON DELETE CASCADE,
- space_id text NOT NULL REFERENCES embedding_space(id),
- positive_sum vector,
- positive_count bigint NOT NULL DEFAULT 0 CHECK (positive_count >= 0),
- negative_sum vector,
- negative_count bigint NOT NULL DEFAULT 0 CHECK (negative_count >= 0),
- PRIMARY KEY (tag_id, space_id)
-);
-CREATE TABLE IF NOT EXISTS tag_statistics_state (
- singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
- initialized boolean NOT NULL DEFAULT false,
- rebuilt_at timestamptz
-);
-INSERT INTO tag_statistics_state (singleton) VALUES (true) ON CONFLICT DO NOTHING;`)
-	if err != nil {
-		return err
-	}
-	if _, err := pool.Exec(ctx, classifierSchema); err != nil {
-		return err
-	}
-	return ensureTagStatisticsInitialized(ctx, pool)
-}
-
 func ensureTagStatisticsInitialized(ctx context.Context, pool *pgxpool.Pool) error {
 	var initialized bool
 	if err := pool.QueryRow(ctx, `SELECT initialized FROM tag_statistics_state`).Scan(&initialized); err != nil {
@@ -117,26 +86,31 @@ type tagStatisticsKey struct {
 	profile string
 }
 
-func mediaTagExamplesTx(ctx context.Context, tx pgx.Tx, mediaID string) (map[tagStatisticsKey]bool, error) {
+type mediaTagExampleKey struct {
+	mediaID string
+	tagStatisticsKey
+}
+
+func mediaTagExamplesTx(ctx context.Context, tx pgx.Tx, mediaIDs []string) (map[mediaTagExampleKey]bool, error) {
 	rows, err := tx.Query(ctx, `WITH examples AS (
- SELECT tag_id, true AS positive FROM media_tag WHERE media_id=$1
+ SELECT media_id, tag_id, true AS positive FROM media_tag WHERE media_id=ANY($1)
  UNION ALL
- SELECT tag_id, false FROM media_negative_tag n WHERE media_id=$1
+ SELECT media_id, tag_id, false FROM media_negative_tag n WHERE media_id=ANY($1)
  AND NOT EXISTS (SELECT FROM media_tag p WHERE p.media_id=n.media_id AND p.tag_id=n.tag_id)
 )
-SELECT x.tag_id, e.space_id, e.profile, x.positive
+SELECT x.media_id, x.tag_id, e.space_id, e.profile, x.positive
 FROM examples x JOIN tag t ON t.id=x.tag_id
-JOIN media_embedding e ON e.media_id=$1
-WHERE t.name<>'tagme' AND e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0`, mediaID)
+JOIN media_embedding e ON e.media_id=x.media_id
+WHERE t.name<>'tagme' AND e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0`, mediaIDs)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	examples := make(map[tagStatisticsKey]bool)
+	examples := make(map[mediaTagExampleKey]bool)
 	for rows.Next() {
-		var key tagStatisticsKey
+		var key mediaTagExampleKey
 		var positive bool
-		if err := rows.Scan(&key.tagID, &key.space, &key.profile, &positive); err != nil {
+		if err := rows.Scan(&key.mediaID, &key.tagID, &key.space, &key.profile, &positive); err != nil {
 			return nil, err
 		}
 		examples[key] = positive
@@ -164,36 +138,42 @@ func withDirtyMediaTagsTx(ctx context.Context, tx pgx.Tx, mediaID string, mutate
 	if err := LockMediaTx(ctx, tx, mediaID); err != nil {
 		return err
 	}
-	before, err := mediaTagExamplesTx(ctx, tx, mediaID)
+	return trackMediaTagChangesTx(ctx, tx, []string{mediaID}, mutate)
+}
+
+func trackMediaTagChangesTx(ctx context.Context, tx pgx.Tx, mediaIDs []string, mutate func() error) error {
+	before, err := mediaTagExamplesTx(ctx, tx, mediaIDs)
 	if err != nil {
 		return err
 	}
 	if err := mutate(); err != nil {
 		return err
 	}
-	after, err := mediaTagExamplesTx(ctx, tx, mediaID)
+	after, err := mediaTagExamplesTx(ctx, tx, mediaIDs)
 	if err != nil {
 		return err
 	}
-	var tagIDs []int64
-	var spaces, profiles []string
-	add := func(key tagStatisticsKey) {
-		tagIDs = append(tagIDs, key.tagID)
-		spaces = append(spaces, key.space)
-		profiles = append(profiles, key.profile)
-	}
+	dirty := make(map[tagStatisticsKey]struct{})
 	for key, positive := range before {
 		if next, exists := after[key]; !exists || positive != next {
-			add(key)
+			dirty[key.tagStatisticsKey] = struct{}{}
 		}
 	}
 	for key := range after {
 		if _, exists := before[key]; !exists {
-			add(key)
+			dirty[key.tagStatisticsKey] = struct{}{}
 		}
 	}
-	if len(tagIDs) == 0 {
+	if len(dirty) == 0 {
 		return nil
+	}
+	tagIDs := make([]int64, 0, len(dirty))
+	spaces := make([]string, 0, len(dirty))
+	profiles := make([]string, 0, len(dirty))
+	for key := range dirty {
+		tagIDs = append(tagIDs, key.tagID)
+		spaces = append(spaces, key.space)
+		profiles = append(profiles, key.profile)
 	}
 	_, err = tx.Exec(ctx, insertDirtyTagStatistics+`
 SELECT d.tag_id, d.space_id, d.profile

@@ -73,7 +73,6 @@ ENV LD_LIBRARY_PATH="/opt/onnxruntime/lib:/opt/libvips/lib:/opt/libvips/lib/x86_
 
 RUN CGO_ENABLED=1 go build -tags="embeddings" -trimpath -ldflags="-s -w" -o /bin/erabooru ./cmd/server \
  && (strip /bin/erabooru || true)
-RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /bin/healthcheck ./cmd/healthcheck
 RUN find /opt/libvips -type f -name "*.so*" -exec sh -c 'for f; do strip --strip-unneeded "$f" || true; done' sh {} +
 
 # ---------- GPU builder ----------
@@ -145,7 +144,6 @@ ENV LD_LIBRARY_PATH="/opt/onnxruntime/lib:/opt/libvips/lib:/opt/libvips/lib/x86_
 
 RUN CGO_ENABLED=1 go build -tags="embeddings" -trimpath -ldflags="-s -w" -o /bin/erabooru ./cmd/server \
  && (strip /bin/erabooru || true)
-RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /bin/healthcheck ./cmd/healthcheck
 RUN find /opt/libvips -type f -name "*.so*" -exec sh -c 'for f; do strip --strip-unneeded "$f" || true; done' sh {} +
 
 # ---------- CPU runtime ----------
@@ -164,7 +162,8 @@ COPY --from=cpu-builder /opt/libvips/share /opt/libvips/share
 COPY --from=cpu-builder /opt/onnxruntime /opt/onnxruntime
 ENV LD_LIBRARY_PATH="/opt/onnxruntime/lib:/opt/libvips/lib:/opt/libvips/lib/x86_64-linux-gnu:/opt/libvips/lib/aarch64-linux-gnu"
 COPY --from=cpu-builder /bin/erabooru /erabooru
-COPY --from=cpu-builder /bin/healthcheck /healthcheck
+RUN printf '%s\n' '#!/bin/sh' 'exec wget -q -O /dev/null http://127.0.0.1:8080/health' > /healthcheck \
+ && chmod 0755 /healthcheck
 USER app
 EXPOSE 8080
 ENTRYPOINT ["/erabooru"]
@@ -185,7 +184,8 @@ COPY --from=gpu-builder /opt/libvips/share /opt/libvips/share
 COPY --from=gpu-builder /opt/onnxruntime /opt/onnxruntime
 ENV LD_LIBRARY_PATH="/opt/onnxruntime/lib:/opt/libvips/lib:/opt/libvips/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH}"
 COPY --from=gpu-builder /bin/erabooru /erabooru
-COPY --from=gpu-builder /bin/healthcheck /healthcheck
+RUN printf '%s\n' '#!/bin/sh' 'exec wget -q -O /dev/null http://127.0.0.1:8080/health' > /healthcheck \
+ && chmod 0755 /healthcheck
 USER app
 EXPOSE 8080
 ENTRYPOINT ["/erabooru"]

@@ -71,7 +71,7 @@ func TestMetadataExportImportRoundTrip(t *testing.T) {
 	}
 	r := gin.New()
 	r.GET("/export", exportTagsHandler(pool))
-	r.POST("/import", importTagsHandler(pool))
+	r.POST("/import", importTagsHandler(pool, config.MetadataImportLimits{}))
 	export := func() (int, map[string]metadataRecord) {
 		t.Helper()
 		res := httptest.NewRecorder()
@@ -201,4 +201,19 @@ func TestMetadataExportImportRoundTrip(t *testing.T) {
 		t.Fatalf("clearing feedback did not update statistics: count=%d err=%v", count, err)
 	}
 	importItems(3, http.StatusOK, metadataRecord{ID: id + "-missing", NegativeTags: []string{}})
+
+	importItems(3, http.StatusOK, before[id])
+	first, last := legacy, legacy
+	first.OriginalName = &changedName
+	first.UploadedAt = &date
+	first.Tags = []string{negative}
+	last.Dates = nil
+	importItems(2, http.StatusOK, first, last)
+	_, afterDuplicates := export()
+	got := afterDuplicates[id]
+	if got.OriginalName == nil || *got.OriginalName != changedName ||
+		got.UploadedAt == nil || !got.UploadedAt.Equal(date) ||
+		len(got.NegativeTags) != 0 || !reflect.DeepEqual(got.Tags, last.Tags) || len(got.Dates) != 0 {
+		t.Fatalf("duplicate records lost sequential effects: %+v", got)
+	}
 }

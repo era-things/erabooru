@@ -103,6 +103,9 @@ func (b *FrameBatcher) run(limiter *InferenceLimiter, maximum int, target time.D
 				break collect
 			case <-b.ctx.Done():
 				timer.Stop()
+				for _, request := range batch {
+					request.result <- frameResult{err: b.ctx.Err()}
+				}
 				return
 			}
 		}
@@ -110,6 +113,9 @@ func (b *FrameBatcher) run(limiter *InferenceLimiter, maximum int, target time.D
 		started := time.Now()
 		release, err := limiter.Acquire(b.ctx, BackgroundInference)
 		if err != nil {
+			for _, request := range batch {
+				request.result <- frameResult{err: err}
+			}
 			return
 		}
 		wait := time.Since(started)

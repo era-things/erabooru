@@ -107,8 +107,6 @@ func TestExportImportCycle(t *testing.T) {
 		t.Fatalf("reset via container Exec failed (%d): %s", code, out)
 	}
 
-	time.Sleep(2 * time.Second)
-
 	srv, err = server.New(ctx, cfg)
 	if err != nil {
 		t.Fatalf("restart server: %v", err)
@@ -121,19 +119,19 @@ func TestExportImportCycle(t *testing.T) {
 	client = ts.Client()
 	ec = common.NewClient(t, client, ts.URL)
 
-	// Now regenerate should work without River errors
+	// Repair discovers originals that survived the database reset.
 	resp, err = client.Post(ts.URL+"/api/admin/regenerate", "application/json", nil)
 	if err != nil {
 		t.Fatalf("regenerate request: %v", err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("regenerate response %d", resp.StatusCode)
 	}
 
-	ec.WaitForMedia(img1Hash, 10*time.Second)
-	ec.WaitForMedia(img2Hash, 10*time.Second)
-	ec.WaitForMedia(img3Hash, 10*time.Second)
+	ec.WaitForMedia(img1Hash, 30*time.Second)
+	ec.WaitForMedia(img2Hash, 30*time.Second)
+	ec.WaitForMedia(img3Hash, 30*time.Second)
 
 	resp, err = client.Post(ts.URL+"/api/admin/import-tags", "application/gzip", bytes.NewReader(first))
 	if err != nil {
@@ -143,8 +141,6 @@ func TestExportImportCycle(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("import response %d", resp.StatusCode)
 	}
-
-	time.Sleep(1 * time.Second)
 
 	resp, err = client.Get(ts.URL + "/api/admin/export-tags")
 	if err != nil {
@@ -161,6 +157,6 @@ func TestExportImportCycle(t *testing.T) {
 	sort.Slice(items2, func(i, j int) bool { return items2[i]["id"].(string) < items2[j]["id"].(string) })
 
 	if !reflect.DeepEqual(items1, items2) {
-		t.Fatalf("export/import mismatch")
+		t.Fatalf("export/import mismatch:\nfirst: %+v\nrestored: %+v", items1, items2)
 	}
 }

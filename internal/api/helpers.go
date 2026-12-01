@@ -4,22 +4,16 @@ import (
 	"net/http"
 	"strings"
 
+	"era/booru/internal/storage"
 	"github.com/gin-gonic/gin"
 )
 
 // idParam extracts the :id parameter and validates it or aborts the request with a 400 Bad Request status.
 func idParam(c *gin.Context) (string, bool) {
-	id := c.Param("id")
-	if len(id) != 32 {
+	id := strings.ToLower(c.Param("id"))
+	if !storage.ValidMediaID(id) {
 		c.AbortWithStatus(http.StatusBadRequest)
-		return "Filename length should be exactly 32 characters", false
-	}
-	// Check if it's valid hex
-	for _, ch := range id {
-		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
-			c.AbortWithStatus(http.StatusBadRequest)
-			return "Invalid filename: must be a hexadecimal string", false
-		}
+		return "", false
 	}
 	return id, true
 }

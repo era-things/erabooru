@@ -38,3 +38,5 @@ func InputSpatialSize() int { return 0 }
 type ModelOptions struct{}
 
 func Available() bool { return false }
+func Ready() bool     { return true }
+func Close() error    { return nil }

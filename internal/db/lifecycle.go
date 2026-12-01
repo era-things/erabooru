@@ -2,6 +2,8 @@ package db
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -9,10 +11,28 @@ import (
 // Only an explicit legacy profile assignment takes this lock exclusively.
 const legacyProfileLock int64 = 731926483
 
+func NewMediaGeneration() (string, error) {
+	var value [16]byte
+	if _, err := rand.Read(value[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(value[:]), nil
+}
+
 // LockMediaTx serializes publication, deletion, repair, and preview installation
 // for one content ID, including when no media row exists yet.
 func LockMediaTx(ctx context.Context, tx pgx.Tx, id string) error {
 	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1), pg_advisory_xact_lock(hashtextextended($2, 0))`, legacyProfileLock, id)
+	return err
+}
+
+// ids are unique and sorted in the same order used by all multi-media writers.
+func LockMediaBatchTx(ctx context.Context, tx pgx.Tx, ids []string) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, legacyProfileLock); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(id, 0))
+FROM unnest($1::text[]) WITH ORDINALITY AS ids(id, position) ORDER BY position`, ids)
 	return err
 }
 

@@ -11,6 +11,11 @@ import (
 
 // TextEmbedding converts a text query into an L2-normalised embedding vector.
 func TextEmbedding(text string) ([]float32, error) {
+	if !Ready() {
+		return nil, ErrInitializing
+	}
+	modelMu.RLock()
+	defer modelMu.RUnlock()
 	if textSess == nil || textTokenizer == nil {
 		return nil, fmt.Errorf("text embedding model not loaded")
 	}

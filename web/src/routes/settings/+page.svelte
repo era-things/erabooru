@@ -2,8 +2,9 @@
 	import TabNav from '$lib/components/TabNav.svelte';
 	import TagStatisticsSettings from '$lib/components/TagStatisticsSettings.svelte';
 	import {
-		regenerateReverseIndex,
-		downloadMediaTags,
+		startMediaRepair,
+		fetchMediaRepair,
+		metadataExportURL,
 		importMediaTags,
 		fetchHiddenTagFilters,
 		createHiddenTagFilter,
@@ -20,6 +21,8 @@
 	let filtersLoading = $state(false);
 	let newFilterValue = $state('');
 	let repairing = $state(false);
+	let repairStatus = $state('');
+	const repairRequests = new AbortController();
 
 	async function regenerate() {
 		if (repairing) return;
@@ -28,26 +31,33 @@
 		}
 		repairing = true;
 		try {
-			await regenerateReverseIndex();
-			alert('Repair scan complete. Queued work will continue in the background.');
+			const { signal } = repairRequests;
+			let job = await startMediaRepair(signal);
+			for (;;) {
+				if (job.state === 'completed') {
+					const result = job.result;
+					const count = result
+						? result.processing_jobs + result.embedding_jobs + result.cleanup_jobs
+						: 0;
+					repairStatus = count
+						? `Repair scan complete. Queued ${count} background ${count === 1 ? 'job' : 'jobs'}.`
+						: 'Repair scan complete. No work needed to be queued.';
+					break;
+				}
+				if (job.state === 'discarded' || job.state === 'cancelled') {
+					repairStatus = 'The repair scan did not finish. You can start it again.';
+					break;
+				}
+				repairStatus =
+					job.state === 'running' ? 'Scanning the collection…' : 'The repair scan is queued.';
+				await new Promise((resolve) => setTimeout(resolve, 2000));
+				if (signal.aborted) break;
+				job = await fetchMediaRepair(job.job_id, signal);
+			}
 		} catch (err) {
-			alert(`Failed to repair media: ${err}`);
+			if (!repairRequests.signal.aborted) repairStatus = `Could not check the repair scan. ${err}`;
 		} finally {
 			repairing = false;
-		}
-	}
-
-	async function exportTags() {
-		try {
-			const blob = await downloadMediaTags();
-			const url = URL.createObjectURL(blob);
-			const a = document.createElement('a');
-			a.href = url;
-			a.download = 'tags_export.ndjson.gz';
-			a.click();
-			URL.revokeObjectURL(url);
-		} catch (err) {
-			alert(`Failed to export: ${err}`);
 		}
 	}
 
@@ -56,8 +66,8 @@
 		const file = input.files && input.files[0];
 		if (!file) return;
 		try {
-			await importMediaTags(file);
-			alert('Import complete');
+			const count = await importMediaTags(file);
+			alert(`Import complete. Restored ${count} metadata ${count === 1 ? 'record' : 'records'}.`);
 		} catch (err) {
 			alert(`Failed to import: ${err}`);
 		}
@@ -137,6 +147,7 @@
 
 	onMount(() => {
 		loadHiddenFilters();
+		return () => repairRequests.abort();
 	});
 </script>
 
@@ -144,14 +155,17 @@
 <div class="space-y-6 p-4">
 	<div class="flex flex-wrap gap-2">
 		<button class="rounded border px-3 py-1" onclick={regenerate} disabled={repairing}>
-			{repairing ? 'Scanning collection...' : 'Repair media processing'}
+			Repair media processing
 		</button>
-		<button class="rounded border px-3 py-1" onclick={exportTags}> Export metadata </button>
+		<a class="rounded border px-3 py-1" href={metadataExportURL} download>Export metadata</a>
 		<button class="rounded border px-3 py-1" onclick={() => fileInput.click()}>
 			Import metadata
 		</button>
 		<input type="file" bind:this={fileInput} accept=".gz" class="hidden" onchange={importTags} />
 	</div>
+	{#if repairStatus}
+		<p class="text-sm" role="status">{repairStatus}</p>
+	{/if}
 	<p class="text-sm text-gray-500">
 		Export assigned and rejected tags, dates, and original filenames. Media files are not included.
 	</p>

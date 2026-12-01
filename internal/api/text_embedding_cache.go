@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	embed "era/booru/internal/embeddings"
 	"era/booru/internal/processing"
 )
 
@@ -75,6 +76,9 @@ func (c *textEmbeddingCache) put(key textEmbeddingCacheKey, vector []float32) {
 }
 
 func (c *textEmbeddingCache) resolve(ctx context.Context, limiter *processing.InferenceLimiter, text string) ([]float32, error) {
+	if !embed.Ready() {
+		return nil, embed.ErrInitializing
+	}
 	trimmed := strings.TrimSpace(text)
 	key := textEmbeddingCacheKey{profile: c.profile(), query: trimmed}
 	if vec, ok := c.get(key); ok {

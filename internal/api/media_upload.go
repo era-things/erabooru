@@ -23,6 +23,9 @@ func readMediaFile(part *multipart.Part) (contentType, originalName string, err 
 		return "", "", fmt.Errorf("file part requires an original filename")
 	}
 	contentType, _, err = mime.ParseMediaType(part.Header.Get("Content-Type"))
+	if contentType == "image/svg+xml" || strings.EqualFold(path.Ext(originalName), ".svg") || strings.EqualFold(path.Ext(originalName), ".svgz") {
+		return "", "", fmt.Errorf("SVG files are not supported")
+	}
 	if err != nil || (!strings.HasPrefix(contentType, "image/") && !strings.HasPrefix(contentType, "video/")) {
 		ext := strings.TrimPrefix(strings.ToLower(path.Ext(originalName)), ".")
 		if (err == nil && contentType != "" && contentType != "application/octet-stream") || (!config.IsImageFormat(ext) && !config.IsVideoFormat(ext)) {

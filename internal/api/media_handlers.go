@@ -2,8 +2,6 @@ package api
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"io"
 	"log"
@@ -26,7 +24,7 @@ import (
 	"github.com/riverqueue/river"
 )
 
-func RegisterMediaRoutes(r *gin.Engine, pool *pgxpool.Pool, store *storage.Store, queueClient *river.Client[pgx.Tx], limiter *processing.InferenceLimiter) {
+func RegisterMediaRoutes(r *gin.Engine, pool *pgxpool.Pool, store *storage.Store, queueClient *river.Client[pgx.Tx], limiter *processing.InferenceLimiter, devMode bool) {
 	textCache := newTextEmbeddingCache(256, func() string { return embed.ActiveProfile().ID }, embed.TextEmbedding)
 	r.GET("/api/media", listCommon(false, pool, limiter, textCache))
 	r.GET("/api/media/previews", listCommon(true, pool, limiter, textCache))
@@ -39,8 +37,12 @@ func RegisterMediaRoutes(r *gin.Engine, pool *pgxpool.Pool, store *storage.Store
 	r.POST("/api/media/:id/tags", updateMediaTagsHandler(pool))
 	r.POST("/api/media/:id/dates", updateMediaDatesHandler(pool))
 	r.DELETE("/api/media/:id", deleteMediaHandler(pool, queueClient))
-	r.StaticFS("/files/originals", http.Dir(store.OriginalsDir()))
-	r.StaticFS("/files/previews", http.Dir(store.PreviewsDir()))
+	originals := serveMediaFile(pool, store, false, devMode)
+	previews := serveMediaFile(pool, store, true, devMode)
+	r.GET("/files/originals/:id", originals)
+	r.HEAD("/files/originals/:id", originals)
+	r.GET("/files/previews/:id", previews)
+	r.HEAD("/files/previews/:id", previews)
 }
 
 func listMediaHandler(pool *pgxpool.Pool, limiter *processing.InferenceLimiter) gin.HandlerFunc {
@@ -121,6 +123,9 @@ func listCommon(previews bool, pool *pgxpool.Pool, limiter *processing.Inference
 					raw = parts[1]
 				}
 				excludeID = strings.TrimSpace(raw)
+				if lower := strings.ToLower(excludeID); storage.ValidMediaID(lower) {
+					excludeID = lower
+				}
 				if desiredName != "" {
 					vectorName = desiredName
 				}
@@ -359,7 +364,7 @@ func completeMediaUpload(c *gin.Context, pool *pgxpool.Pool, store *storage.Stor
 			_ = store.Remove(id)
 		}
 	}()
-	generation, err := newGeneration()
+	generation, err := db.NewMediaGeneration()
 	if err != nil {
 		c.AbortWithStatus(http.StatusInternalServerError)
 		return
@@ -411,14 +416,6 @@ func embeddingAvailability(item db.Media) string {
 	return "missing" // Settled media with no job; repair can schedule it.
 }
 
-func newGeneration() (string, error) {
-	var value [16]byte
-	if _, err := rand.Read(value[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(value[:]), nil
-}
-
 func updateMediaTagsHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var body struct {
@@ -432,6 +429,10 @@ func updateMediaTagsHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 		clean := normalizeTags(body.Tags)
 
 		if err := db.SetMediaTags(c.Request.Context(), pool, id, clean); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				c.AbortWithStatus(http.StatusNotFound)
+				return
+			}
 			log.Printf("update media tags %s: %v", id, err)
 			c.AbortWithStatus(http.StatusInternalServerError)
 			return
@@ -454,7 +455,13 @@ func updateMediaDatesHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 
 		vals := make([]db.DateValue, 0, len(body.Dates))
+		seen := make(map[string]bool, len(body.Dates))
 		for _, d := range body.Dates {
+			if strings.TrimSpace(d.Name) == "" || seen[d.Name] {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "date names must be non-empty and unique"})
+				return
+			}
+			seen[d.Name] = true
 			t, err := time.Parse("2006-01-02", d.Value)
 			if err != nil {
 				log.Printf("parse date %s: %v", d.Value, err)
@@ -465,6 +472,10 @@ func updateMediaDatesHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 
 		if err := db.SetMediaDates(c.Request.Context(), pool, id, vals); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				c.AbortWithStatus(http.StatusNotFound)
+				return
+			}
 			log.Printf("update media dates %s: %v", id, err)
 			c.AbortWithStatus(http.StatusInternalServerError)
 			return

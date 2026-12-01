@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pgvector "github.com/pgvector/pgvector-go"
 	pgxvec "github.com/pgvector/pgvector-go/pgx"
@@ -211,18 +212,9 @@ func Open(ctx context.Context, cfg *config.Config) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Ensure the pgvector extension exists once before building the pool so
-	// pooled connections only need to register codecs in AfterConnect.
-	bootstrap, err := pgx.ConnectConfig(ctx, poolCfg.ConnConfig.Copy())
-	if err != nil {
+	if err := bootstrapSchema(ctx, poolCfg.ConnConfig.Copy()); err != nil {
 		return nil, err
 	}
-	if _, err := bootstrap.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS vector`); err != nil {
-		_ = bootstrap.Close(ctx)
-		return nil, err
-	}
-	_ = bootstrap.Close(ctx)
-
 	poolCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
 		return pgxvec.RegisterTypes(ctx, conn)
 	}
@@ -230,208 +222,11 @@ func Open(ctx context.Context, cfg *config.Config) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := migrate(ctx, pool); err != nil {
-		pool.Close()
-		return nil, err
-	}
 	if _, err := SupportsIterativeScan(ctx, pool); err != nil {
 		pool.Close()
 		return nil, err
 	}
 	return pool, nil
-}
-
-func migrate(ctx context.Context, pool *pgxpool.Pool) error {
-	var incompatible bool
-	if err := pool.QueryRow(ctx, `SELECT to_regclass('media') IS NOT NULL AND NOT EXISTS (
-		SELECT 1 FROM pg_attribute
-		WHERE attrelid = to_regclass('media') AND attname = 'generation' AND NOT attisdropped
-	)`).Scan(&incompatible); err != nil {
-		return err
-	}
-	if incompatible {
-		return errors.New("database uses the previous schema; reset the PostgreSQL volume before starting this version")
-	}
-
-	var existingVersion int
-	if err := pool.QueryRow(ctx, `SELECT COALESCE((
-		SELECT version FROM schema_version WHERE singleton
-	), 0)`).Scan(&existingVersion); err != nil {
-		// schema_version may not exist on a fresh database.
-		var pgErr *pgconn.PgError
-		if !errors.As(err, &pgErr) || pgErr.Code != "42P01" {
-			return err
-		}
-	}
-	if existingVersion >= currentSchemaVersion {
-		return ensureTagStatisticsInitialized(ctx, pool)
-	}
-
-	_, err := pool.Exec(ctx, `
-CREATE EXTENSION IF NOT EXISTS vector;
-
-CREATE TABLE IF NOT EXISTS schema_version (
-	singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-	version integer NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS media (
-    id text PRIMARY KEY,
-	generation text NOT NULL,
-	status text NOT NULL CHECK (status IN ('queued', 'processing', 'retrying', 'ready', 'failed')),
-	error text,
-    format text,
-    width integer CHECK (width > 0),
-    height integer CHECK (height > 0),
-    duration integer CHECK (duration >= 0),
-    vips_preview boolean NOT NULL DEFAULT false,
-    size bigint NOT NULL CHECK (size >= 0),
-    uploaded_at timestamptz NOT NULL DEFAULT now(),
-    original_name text NOT NULL DEFAULT ''
-);
-
--- Existing media has no recoverable filename. Preserve its content and leave the name empty.
-ALTER TABLE media ADD COLUMN IF NOT EXISTS original_name text NOT NULL DEFAULT '';
-ALTER TABLE media ADD COLUMN IF NOT EXISTS vips_preview boolean NOT NULL DEFAULT false;
-
--- Upgrade existing installations without resetting their media.
-ALTER TABLE media DROP CONSTRAINT IF EXISTS media_status_check;
-ALTER TABLE media ADD CONSTRAINT media_status_check
-    CHECK (status IN ('queued', 'processing', 'retrying', 'ready', 'failed'));
-CREATE INDEX IF NOT EXISTS media_ready_uploaded_idx
-    ON media (uploaded_at DESC, id DESC) WHERE status = 'ready';
-
--- Retained after cleanup so repair cannot resurrect intentionally deleted files.
-CREATE TABLE IF NOT EXISTS deleted_media (
-    id text PRIMARY KEY,
-    generation text NOT NULL,
-    cleaned_at timestamptz
-);
-
-CREATE TABLE IF NOT EXISTS tag (
-    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    name text NOT NULL UNIQUE,
-    type text NOT NULL DEFAULT 'user_tag' CHECK (type IN ('user_tag', 'meta_tag'))
-);
-CREATE INDEX IF NOT EXISTS tag_name_pattern_idx ON tag (name text_pattern_ops);
-
-CREATE TABLE IF NOT EXISTS media_tag (
-    media_id text NOT NULL REFERENCES media(id) ON DELETE CASCADE,
-    tag_id bigint NOT NULL REFERENCES tag(id) ON DELETE CASCADE,
-    PRIMARY KEY (media_id, tag_id)
-);
-DROP INDEX IF EXISTS media_tag_tag_id_idx;
-CREATE INDEX IF NOT EXISTS media_tag_tag_id_idx ON media_tag(tag_id, media_id);
-
-CREATE TABLE IF NOT EXISTS media_date (
-    media_id text NOT NULL REFERENCES media(id) ON DELETE CASCADE,
-    name text NOT NULL,
-    value date NOT NULL,
-    PRIMARY KEY (media_id, name)
-);
-
-CREATE TABLE IF NOT EXISTS embedding_space (
-	id text PRIMARY KEY,
-	model text NOT NULL,
-	dimensions integer NOT NULL CHECK (dimensions > 0),
-	distance text NOT NULL CHECK (distance IN ('cosine', 'inner_product', 'l2'))
-);
-INSERT INTO embedding_space (id, model, dimensions, distance)
-VALUES ('vision', 'siglip2-base', 768, 'inner_product') ON CONFLICT (id) DO NOTHING;
-
-CREATE TABLE IF NOT EXISTS media_embedding (
-    media_id text NOT NULL REFERENCES media(id) ON DELETE CASCADE,
-	space_id text NOT NULL REFERENCES embedding_space(id),
-	generation text NOT NULL,
-	status text NOT NULL CHECK (status IN ('queued', 'processing', 'retrying', 'ready', 'failed')),
-	error text,
-    value halfvec(768),
-    profile text NOT NULL DEFAULT '',
-    PRIMARY KEY (media_id, space_id)
-);
-ALTER TABLE media_embedding ADD COLUMN IF NOT EXISTS profile text NOT NULL DEFAULT '';
-DO $$
-BEGIN
-    IF EXISTS (
-        SELECT 1 FROM pg_attribute a
-        JOIN pg_type t ON t.oid = a.atttypid
-        WHERE a.attrelid = 'media_embedding'::regclass
-          AND a.attname = 'value'
-          AND NOT a.attisdropped
-          AND t.typname <> 'halfvec'
-    ) THEN
-        DROP INDEX IF EXISTS media_embedding_vision_hnsw_idx;
-        DROP INDEX IF EXISTS media_embedding_sample;
-        DROP TRIGGER IF EXISTS classifier_pool_changed ON media_embedding;
-        ALTER TABLE media_embedding
-            DROP COLUMN IF EXISTS value_norm,
-            DROP COLUMN IF EXISTS value_dimensions;
-        UPDATE media_embedding
-            SET value = NULL, status = 'failed',
-                error = 'Legacy embedding has invalid dimensions. Use Repair media processing in Settings to regenerate it.'
-            WHERE value IS NOT NULL AND vector_dims(value) <> 768;
-        -- Flush any deferred tag_review_changed events queued by the UPDATE above
-        -- before altering the table structure.
-        SET CONSTRAINTS ALL IMMEDIATE;
-        ALTER TABLE media_embedding
-            ALTER COLUMN value TYPE halfvec(768) USING (
-                CASE
-                    WHEN value IS NOT NULL AND vector_norm(value) > 0
-                        THEN l2_normalize(value::vector(768))::halfvec(768)
-                    ELSE value::vector(768)::halfvec(768)
-                END
-            );
-        IF to_regclass('tag_statistics_state') IS NOT NULL THEN
-            UPDATE tag_statistics_state SET initialized = false;
-        END IF;
-        IF to_regclass('tag_classifier') IS NOT NULL THEN
-            UPDATE tag_classifier SET revision = revision + 1, due_at = now(), last_error = NULL;
-        END IF;
-    END IF;
-END $$;
-ALTER TABLE media_embedding DROP CONSTRAINT IF EXISTS media_embedding_status_check;
-ALTER TABLE media_embedding ADD CONSTRAINT media_embedding_status_check
-    CHECK (status IN ('queued', 'processing', 'retrying', 'ready', 'failed'));
-CREATE INDEX IF NOT EXISTS media_embedding_vision_hnsw_idx
-    ON media_embedding USING hnsw (value halfvec_ip_ops)
-	WHERE space_id = 'vision' AND status = 'ready';
-
-CREATE TABLE IF NOT EXISTS hidden_tag_filter (
-    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    value text NOT NULL UNIQUE CHECK (length(value) <= 1024),
-    created_at timestamptz NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS app_settings (
-    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-    active_hidden_filter_id bigint NOT NULL REFERENCES hidden_tag_filter(id)
-);
-`)
-	if err != nil {
-		return err
-	}
-	if err := migrateTagStatistics(ctx, pool); err != nil {
-		return err
-	}
-	if _, err := pool.Exec(ctx, `DO $$
-DECLARE tbl text;
-BEGIN
-	FOREACH tbl IN ARRAY ARRAY['media', 'media_embedding', 'media_tag', 'media_negative_tag', 'tag', 'tag_statistics', 'tag_classifier'] LOOP
-		IF to_regclass(tbl) IS NOT NULL THEN
-			EXECUTE format('DROP TRIGGER IF EXISTS tag_review_changed ON %I', tbl);
-		END IF;
-	END LOOP;
-END $$;
-DROP FUNCTION IF EXISTS invalidate_tag_review();
-DROP TABLE IF EXISTS tag_review_state;`); err != nil {
-		return err
-	}
-	if err := EnsureHiddenTagDefaults(ctx, pool); err != nil {
-		return err
-	}
-	_, err = pool.Exec(ctx, `INSERT INTO schema_version (singleton, version) VALUES (true, $1)
-ON CONFLICT (singleton) DO UPDATE SET version = EXCLUDED.version`, currentSchemaVersion)
-	return err
 }
 
 func IsConflict(err error) bool {
@@ -467,21 +262,16 @@ WHERE id = $1 AND generation = $2 AND status IN ('queued', 'processing', 'retryi
 	if result.RowsAffected() != 1 {
 		return pgx.ErrNoRows
 	}
-	var tagID int64
-	err = tx.QueryRow(ctx, `SELECT id FROM tag WHERE name = 'tagme'`).Scan(&tagID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		err = tx.QueryRow(ctx, `INSERT INTO tag (name) VALUES ('tagme')
-ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id`).Scan(&tagID)
-	}
+	tags, err := resolveTagIDsTx(ctx, tx, []string{"tagme"})
 	if err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO media_tag (media_id, tag_id) VALUES ($1, $2)
-ON CONFLICT DO NOTHING`, item.ID, tagID); err != nil {
+ON CONFLICT DO NOTHING`, item.ID, tags["tagme"]); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO media_date (media_id, name, value)
-SELECT id, 'upload', uploaded_at FROM media WHERE id = $1 ON CONFLICT DO NOTHING`, item.ID); err != nil {
+SELECT id, 'upload', (uploaded_at AT TIME ZONE 'UTC')::date FROM media WHERE id = $1 ON CONFLICT DO NOTHING`, item.ID); err != nil {
 		return err
 	}
 	return nil
@@ -611,44 +401,42 @@ func GetMediaDetail(ctx context.Context, pool *pgxpool.Pool, id string) (Media, 
 
 func getMedia(ctx context.Context, pool *pgxpool.Pool, id string, readyOnly bool) (Media, error) {
 	var item Media
-	err := pool.QueryRow(ctx, `SELECT id, original_name, generation, status, error, COALESCE(format, ''), COALESCE(width, 0), COALESCE(height, 0), duration, size, uploaded_at, vips_preview
-FROM media WHERE id = $1 AND (NOT $2 OR status = 'ready')`, id, readyOnly).
-		Scan(&item.ID, &item.OriginalName, &item.Generation, &item.Status, &item.Error, &item.Format, &item.Width, &item.Height, &item.Duration, &item.Size, &item.UploadedAt, &item.VipsPreview)
+	var dateNames, embeddingSpaces, embeddingStates []string
+	var dateValues []time.Time
+	var embeddingErrors []*string
+	err := pool.QueryRow(ctx, `SELECT m.id, m.original_name, m.generation, m.status, m.error,
+ COALESCE(m.format, ''), COALESCE(m.width, 0), COALESCE(m.height, 0), m.duration, m.size, m.uploaded_at, m.vips_preview,
+ COALESCE((SELECT jsonb_agg(jsonb_build_object('id', t.id, 'name', t.name, 'count',
+   (SELECT count(*)::int FROM media_tag all_mt WHERE all_mt.tag_id=t.id)) ORDER BY t.name)
+   FROM media_tag mt JOIN tag t ON t.id=mt.tag_id WHERE mt.media_id=m.id), '[]'::jsonb),
+ ARRAY(SELECT name FROM media_date WHERE media_id=m.id ORDER BY name),
+ ARRAY(SELECT value FROM media_date WHERE media_id=m.id ORDER BY name),
+ ARRAY(SELECT space_id FROM media_embedding WHERE media_id=m.id ORDER BY space_id),
+ ARRAY(SELECT status FROM media_embedding WHERE media_id=m.id ORDER BY space_id),
+ ARRAY(SELECT error FROM media_embedding WHERE media_id=m.id ORDER BY space_id)
+FROM media m WHERE m.id=$1 AND (NOT $2 OR m.status='ready')`, id, readyOnly).
+		Scan(&item.ID, &item.OriginalName, &item.Generation, &item.Status, &item.Error, &item.Format,
+			&item.Width, &item.Height, &item.Duration, &item.Size, &item.UploadedAt, &item.VipsPreview,
+			&item.Tags, &dateNames, &dateValues, &embeddingSpaces, &embeddingStates, &embeddingErrors)
 	if err != nil {
 		return Media{}, err
 	}
-	tagRows, err := pool.Query(ctx, `SELECT t.id, t.name, (SELECT count(*)::int FROM media_tag all_mt WHERE all_mt.tag_id = t.id)
-FROM tag t JOIN media_tag mt ON mt.tag_id = t.id WHERE mt.media_id = $1 ORDER BY t.name`, id)
-	if err != nil {
-		return Media{}, err
+	item.Dates = make([]DateValue, len(dateNames))
+	for i, name := range dateNames {
+		item.Dates[i] = DateValue{Name: name, Value: dateValues[i]}
 	}
-	item.Tags, err = pgx.CollectRows(tagRows, pgx.RowToStructByPos[Tag])
-	if err != nil {
-		return Media{}, err
-	}
-
-	dateRows, err := pool.Query(ctx, `SELECT name, value FROM media_date WHERE media_id = $1 ORDER BY name`, id)
-	if err != nil {
-		return Media{}, err
-	}
-	item.Dates, err = pgx.CollectRows(dateRows, pgx.RowToStructByPos[DateValue])
-	if err != nil {
-		return Media{}, err
-	}
-
-	embeddingRows, err := pool.Query(ctx, `SELECT space_id, status, error FROM media_embedding WHERE media_id = $1 ORDER BY space_id`, id)
-	if err != nil {
-		return Media{}, err
-	}
-	item.Embeddings, err = pgx.CollectRows(embeddingRows, func(row pgx.CollectableRow) (Embedding, error) {
-		var embedding Embedding
-		err := row.Scan(&embedding.Space, &embedding.Status, &embedding.Error)
-		return embedding, err
-	})
-	if err != nil {
-		return Media{}, err
+	item.Embeddings = make([]Embedding, len(embeddingSpaces))
+	for i, space := range embeddingSpaces {
+		item.Embeddings[i] = Embedding{Space: space, Status: embeddingStates[i], Error: embeddingErrors[i]}
 	}
 	return item, nil
+}
+
+func GetMediaEmbedTarget(ctx context.Context, pool *pgxpool.Pool, id string) (Media, error) {
+	var item Media
+	err := pool.QueryRow(ctx, `SELECT COALESCE(format,''), duration, vips_preview
+FROM media WHERE id=$1 AND status='ready'`, id).Scan(&item.Format, &item.Duration, &item.VipsPreview)
+	return item, err
 }
 
 func GetMediaVector(ctx context.Context, pool *pgxpool.Pool, mediaID, space string) ([]float32, string, error) {
@@ -712,46 +500,67 @@ func replaceTagLinksTx(ctx context.Context, tx pgx.Tx, table, mediaID string, na
 	if len(names) == 0 {
 		return nil
 	}
-	byName := make(map[string]int64, len(names))
-	unique := make([]string, 0, len(names))
-	for _, name := range names {
-		if _, seen := byName[name]; !seen {
-			byName[name] = 0
-			unique = append(unique, name)
-		}
-	}
-	rows, err := tx.Query(ctx, `SELECT name, id FROM tag WHERE name = ANY($1)`, unique)
+	byName, err := resolveTagIDsTx(ctx, tx, names)
 	if err != nil {
 		return err
 	}
-	if err := scanTagIDs(rows, byName); err != nil {
+	var links mediaTagLinks
+	links.add(mediaID, names, byName)
+	return insertMediaTagLinksTx(ctx, tx, table, links)
+}
+
+func replaceMediaTagLinksTx(ctx context.Context, tx pgx.Tx, table string, ids []string, links mediaTagLinks) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM `+table+` WHERE media_id=ANY($1)`, ids); err != nil {
 		return err
 	}
+	return insertMediaTagLinksTx(ctx, tx, table, links)
+}
 
-	missing := make([]string, 0)
-	for _, name := range unique {
-		if byName[name] == 0 {
+func insertMediaTagLinksTx(ctx context.Context, tx pgx.Tx, table string, links mediaTagLinks) error {
+	if len(links.mediaIDs) == 0 {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO `+table+` (media_id, tag_id)
+SELECT * FROM unnest($1::text[], $2::bigint[]) ON CONFLICT DO NOTHING`, links.mediaIDs, links.tagIDs)
+	return err
+}
+
+func resolveTagIDsTx(ctx context.Context, tx pgx.Tx, names []string) (map[string]int64, error) {
+	byName := make(map[string]int64, len(names))
+	if len(names) == 0 {
+		return byName, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT name, id FROM tag WHERE name=ANY($1)`, names)
+	if err != nil {
+		return nil, err
+	}
+	if err := scanTagIDs(rows, byName); err != nil {
+		return nil, err
+	}
+	var missing []string
+	for _, name := range names {
+		if _, exists := byName[name]; !exists {
 			missing = append(missing, name)
+			byName[name] = 0
 		}
 	}
 	if len(missing) > 0 {
-		insRows, err := tx.Query(ctx, `INSERT INTO tag (name) SELECT unnest($1::text[]) ORDER BY 1
-ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING name, id`, missing)
+		if _, err := tx.Exec(ctx, `INSERT INTO tag (name)
+SELECT unnest($1::text[]) ORDER BY 1 ON CONFLICT DO NOTHING`, missing); err != nil {
+			return nil, err
+		}
+		rows, err := tx.Query(ctx, `SELECT name, id FROM tag WHERE name=ANY($1)`, missing)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if err := scanTagIDs(insRows, byName); err != nil {
-			return err
+		if err := scanTagIDs(rows, byName); err != nil {
+			return nil, err
 		}
 	}
-
-	tagIDs := make([]int64, 0, len(unique))
-	for _, name := range unique {
-		tagIDs = append(tagIDs, byName[name])
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO `+table+` (media_id, tag_id)
-SELECT $1, unnest($2::bigint[]) ON CONFLICT DO NOTHING`, mediaID, tagIDs)
-	return err
+	return byName, nil
 }
 
 func setMediaTagsTx(ctx context.Context, tx pgx.Tx, mediaID string, names []string) error {
@@ -778,6 +587,13 @@ func SetMediaDates(ctx context.Context, pool *pgxpool.Pool, mediaID string, date
 	if err := LockMediaTx(ctx, tx, mediaID); err != nil {
 		return err
 	}
+	exists, err := MediaExists(ctx, tx, mediaID)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return pgx.ErrNoRows
+	}
 	if err := setMediaDatesTx(ctx, tx, mediaID, dates); err != nil {
 		return err
 	}
@@ -788,19 +604,22 @@ func setMediaDatesTx(ctx context.Context, tx pgx.Tx, mediaID string, dates []Dat
 	if _, err := tx.Exec(ctx, `DELETE FROM media_date WHERE media_id = $1`, mediaID); err != nil {
 		return err
 	}
+	if len(dates) == 0 {
+		return nil
+	}
 	names := make([]string, len(dates))
-	values := make([]time.Time, len(dates))
+	values := make([]pgtype.Date, len(dates))
 	var uploadedAt *time.Time
 	for i, date := range dates {
 		names[i] = date.Name
-		values[i] = date.Value
+		values[i] = calendarDate(date.Value)
 		if date.Name == "upload" {
 			value := date.Value
 			uploadedAt = &value
 		}
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO media_date (media_id, name, value)
-SELECT $1, input.name, input.value FROM unnest($2::text[], $3::timestamptz[]) AS input(name, value)`, mediaID, names, values); err != nil {
+SELECT $1, input.name, input.value FROM unnest($2::text[], $3::date[]) AS input(name, value)`, mediaID, names, values); err != nil {
 		return err
 	}
 	if uploadedAt != nil {
@@ -809,6 +628,11 @@ SELECT $1, input.name, input.value FROM unnest($2::text[], $3::timestamptz[]) AS
 		}
 	}
 	return nil
+}
+
+func calendarDate(at time.Time) pgtype.Date {
+	year, month, day := at.UTC().Date()
+	return pgtype.Date{Time: time.Date(year, month, day, 0, 0, 0, 0, time.UTC), Valid: true}
 }
 
 var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
@@ -838,16 +662,6 @@ LEFT JOIN media_tag mt ON mt.tag_id = t.id ` + where + ` GROUP BY t.id, t.name`
 }
 
 const defaultHiddenFilter = ""
-
-func EnsureHiddenTagDefaults(ctx context.Context, pool *pgxpool.Pool) error {
-	_, err := pool.Exec(ctx, `WITH default_filter AS (
-    INSERT INTO hidden_tag_filter (value) VALUES ('')
-    ON CONFLICT (value) DO UPDATE SET value = EXCLUDED.value RETURNING id
-)
-INSERT INTO app_settings (singleton, active_hidden_filter_id)
-SELECT true, id FROM default_filter ON CONFLICT (singleton) DO NOTHING`)
-	return err
-}
 
 func ListHiddenTagFilters(ctx context.Context, pool *pgxpool.Pool) ([]HiddenTagFilter, error) {
 	rows, err := pool.Query(ctx, `SELECT id, value, created_at FROM hidden_tag_filter ORDER BY created_at, id`)

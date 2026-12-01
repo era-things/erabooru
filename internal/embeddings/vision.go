@@ -34,6 +34,14 @@ func l2(v []float32) {
 
 // VisionEmbeddingsRGB24 embeds frames prepared at the model's resolved input size.
 func VisionEmbeddingsRGB24(frames [][]byte) ([][]float32, error) {
+	if !Ready() {
+		return nil, ErrInitializing
+	}
+	modelMu.RLock()
+	defer modelMu.RUnlock()
+	if !Ready() {
+		return nil, ErrInitializing
+	}
 	if len(frames) == 0 {
 		return nil, fmt.Errorf("vision embedding batch is empty")
 	}
@@ -104,7 +112,7 @@ func runVisionModelBatch(pix []float32, S, batch int) ([][]float32, error) {
 	}
 	defer in.Destroy()
 
-	sess := Session()
+	sess := dynSess
 	if sess == nil {
 		return nil, fmt.Errorf("vision session not initialised")
 	}

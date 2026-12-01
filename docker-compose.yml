@@ -34,6 +34,7 @@ services:
 
   app:
     image: booru:cpu
+    stop_grace_period: 75s
     build:
       context: .
       dockerfile: Dockerfile.prod
@@ -51,6 +52,8 @@ services:
       - FFMPEG_THREADS=${FFMPEG_THREADS:-1}
       - ONNX_INTRA_THREADS=${ONNX_INTRA_THREADS:-}
       - DEV_MODE=${DEV_MODE:-false}
+      - METADATA_IMPORT_COMPRESSED_MIB=${METADATA_IMPORT_COMPRESSED_MIB:-64}
+      - METADATA_IMPORT_EXPANDED_MIB=${METADATA_IMPORT_EXPANDED_MIB:-512}
       - MODEL_CACHE_DIR=/cache/models
       - MODEL_NAME=${MODEL_NAME:-Siglip2_FP16}
       - MODEL_REPOSITORY=${MODEL_REPOSITORY:-onnx-community/siglip2-base-patch16-224-ONNX}

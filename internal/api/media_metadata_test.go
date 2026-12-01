@@ -1,9 +1,57 @@
 package api
 
 import (
+	"bytes"
+	"compress/gzip"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	"era/booru/internal/config"
+	"github.com/gin-gonic/gin"
 )
+
+func TestMetadataImportLimitsAndChecksum(t *testing.T) {
+	raw := []byte("{\"version\":3}\n")
+	var buf bytes.Buffer
+	writer := gzip.NewWriter(&buf)
+	if _, err := writer.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	valid := buf.Bytes()
+	bad := bytes.Clone(valid)
+	bad[len(bad)-8] ^= 0xff // Corrupt the gzip checksum, leaving the JSON intact.
+	for _, tc := range []struct {
+		name                 string
+		body                 []byte
+		compressed, expanded int
+		want                 int
+	}{
+		{"exact_limits", valid, len(valid), len(raw), http.StatusOK},
+		{"compressed_overflow", valid, len(valid) - 1, len(raw), http.StatusRequestEntityTooLarge},
+		{"expanded_overflow", valid, len(valid), len(raw) - 1, http.StatusRequestEntityTooLarge},
+		{"bad_checksum", bad, len(bad), len(raw), http.StatusBadRequest},
+		{"truncated_trailer", valid[:len(valid)-1], len(valid), len(raw), http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := gin.New()
+			r.POST("/import", importTagsHandler(nil, config.MetadataImportLimits{
+				Compressed: int64(tc.compressed), Expanded: int64(tc.expanded),
+			}))
+			req := httptest.NewRequest(http.MethodPost, "/import", bytes.NewReader(tc.body))
+			req.ContentLength = -1
+			response := httptest.NewRecorder()
+			r.ServeHTTP(response, req)
+			if response.Code != tc.want {
+				t.Fatalf("got %d, want %d: %s", response.Code, tc.want, response.Body)
+			}
+		})
+	}
+}
 
 func TestMetadataRecordValidation(t *testing.T) {
 	for _, test := range []struct {

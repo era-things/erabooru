@@ -4,6 +4,7 @@ package embed
 
 import (
 	"era/booru/internal/processing"
+	"errors"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -18,6 +19,8 @@ import (
 
 var (
 	once             sync.Once
+	modelMu          sync.RWMutex
+	ready            atomic.Bool
 	loadErr          error
 	dynSess          *ort.DynamicAdvancedSession
 	outputName       string
@@ -35,10 +38,13 @@ func init() {
 }
 
 func Available() bool { return true }
+func Ready() bool     { return ready.Load() }
 
 // Load must be called once (e.g. from main). dir contains vision_model_fp16.onnx
 func Load(dir string) error {
 	once.Do(func() {
+		modelMu.Lock()
+		defer modelMu.Unlock()
 		// init the global ORT environment once
 		if !ort.IsInitialized() {
 			if err := ort.InitializeEnvironment(); err != nil {
@@ -168,6 +174,7 @@ func Load(dir string) error {
 		if loadErr == nil {
 			loadErr = loadProfile(dir, InputSpatialSize())
 		}
+		ready.Store(loadErr == nil)
 	})
 	return loadErr
 }
@@ -229,9 +236,25 @@ func sessionOptionsWithCUDA() (*ort.SessionOptions, func()) {
 	return options, cleanup
 }
 
-func Session() *ort.DynamicAdvancedSession { return dynSess }
-
-func OutputName() string { return outputName }
+func Close() error {
+	modelMu.Lock()
+	defer modelMu.Unlock()
+	ready.Store(false)
+	activeProfile.Store(nil)
+	var err error
+	if textSess != nil {
+		err = textSess.Destroy()
+		textSess = nil
+	}
+	if dynSess != nil {
+		err = errors.Join(err, dynSess.Destroy())
+		dynSess = nil
+	}
+	if ort.IsInitialized() {
+		err = errors.Join(err, ort.DestroyEnvironment())
+	}
+	return err
+}
 
 func InputSpatialSize() int { return int(inputSpatialSize.Load()) }
 

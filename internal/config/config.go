@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 
@@ -19,6 +20,22 @@ type Config struct {
 	EmbeddingBatchSize     int
 	EmbeddingBatchTargetMS int
 	DevMode                bool // enable development features like auto migration
+	MetadataImport         MetadataImportLimits
+}
+
+type MetadataImportLimits struct {
+	Compressed int64
+	Expanded   int64
+}
+
+func (l MetadataImportLimits) WithDefaults() MetadataImportLimits {
+	if l.Compressed == 0 {
+		l.Compressed = 64 << 20
+	}
+	if l.Expanded == 0 {
+		l.Expanded = 512 << 20
+	}
+	return l
 }
 
 func Load() (*Config, error) {
@@ -60,6 +77,14 @@ func Load() (*Config, error) {
 	if postgresDSN == "" {
 		return nil, errors.New("POSTGRES_DSN is required")
 	}
+	compressed, err := optionalMiB("METADATA_IMPORT_COMPRESSED_MIB")
+	if err != nil {
+		return nil, err
+	}
+	expanded, err := optionalMiB("METADATA_IMPORT_EXPANDED_MIB")
+	if err != nil {
+		return nil, err
+	}
 	cfg := &Config{
 		PostgresDSN:            postgresDSN,
 		MediaRoot:              getEnvOrDefault("MEDIA_ROOT", "/data/media"),
@@ -70,8 +95,21 @@ func Load() (*Config, error) {
 		EmbeddingBatchSize:     batchSize,
 		EmbeddingBatchTargetMS: batchTarget,
 		DevMode:                getEnvOrDefault("DEV_MODE", "false") == "true",
+		MetadataImport:         MetadataImportLimits{Compressed: compressed, Expanded: expanded},
 	}
 	return cfg, nil
+}
+
+func optionalMiB(key string) (int64, error) {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return 0, nil
+	}
+	size, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || size < 1 || size > math.MaxInt64>>20 {
+		return 0, fmt.Errorf("%s must be a positive size in MiB", key)
+	}
+	return size << 20, nil
 }
 
 func positiveIntEnv(key string, fallback int) (int, error) {

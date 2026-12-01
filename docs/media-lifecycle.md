@@ -33,6 +33,24 @@ markers. No database reset is needed for this upgrade. Interrupted processes can
 leave application status behind River's final job state; the repair action
 recovers rows once no active River job remains.
 
+`POST /api/admin/regenerate` returns `202 Accepted` and a River job ID. Use
+`GET /api/admin/regenerate/:job` or Settings to follow the scan. A completed
+scan reports how many ingestion, embedding, and cleanup jobs it queued.
+Those jobs run independently after the scan.
+
+The media volume stores originals and previews in two-character shards of the
+content ID. Stop older app instances before upgrading a shared volume.
+Startup moves flat-layout files into their shards and resumes
+after a partial migration. If the same ID exists in both layouts with
+different bytes, startup reports both paths and preserves both copies.
+To roll back to an older release that expects a flat layout, stop all app
+instances and back up the volume before moving each shard's files back to its
+`originals` or `previews` directory. Resolve any duplicate paths before
+restarting the older release.
+
+`/health` reports HTTP liveness. `/ready` returns 204 once PostgreSQL and any
+enabled embedding model are ready, and 503 while they are unavailable.
+
 ## Verification
 
 `go test ./...` runs unit tests. Set `TEST_DATABASE_DSN` to an isolated PostgreSQL

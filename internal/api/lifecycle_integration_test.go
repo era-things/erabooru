@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +23,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
+	"github.com/riverqueue/river/rivertest"
 	"github.com/riverqueue/river/rivertype"
 )
 
@@ -43,16 +46,18 @@ func TestLifecycleRetryDeletionAndReupload(t *testing.T) {
 	}
 	process := &mediaworker.ProcessWorker{Store: store, DB: pool, Decode: processing.NewLimiter(1)}
 	cleanup := &mediaworker.CleanupWorker{Store: store, DB: pool}
+	repair := &mediaworker.RepairWorker{Store: store, DB: pool}
 	workers := river.NewWorkers()
 	river.AddWorker(workers, process)
 	river.AddWorker(workers, cleanup)
+	river.AddWorker(workers, repair)
 	client, err := queue.NewClient(ctx, pool, workers, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	router := gin.New()
-	RegisterMediaRoutes(router, pool, store, client, processing.NewInferenceLimiter(1))
-	RegisterAdminRoutes(router, pool, store, client)
+	RegisterMediaRoutes(router, pool, store, client, processing.NewInferenceLimiter(1), false)
+	RegisterAdminRoutes(router, pool, client, config.MetadataImportLimits{})
 	request := func(method, path string, body []byte) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, bytes.NewReader(body))
 		if method == http.MethodPost && path == "/api/media" {
@@ -61,6 +66,44 @@ func TestLifecycleRetryDeletionAndReupload(t *testing.T) {
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, r)
 		return w
+	}
+	repairWorker := rivertest.NewWorker(t, riverpgxv5.New(pool), &river.Config{}, repair)
+	runRepair := func() {
+		t.Helper()
+		start := func() int64 {
+			response := request(http.MethodPost, "/api/admin/regenerate", nil)
+			var job struct {
+				ID int64 `json:"job_id"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &job); err != nil || response.Code != http.StatusAccepted || job.ID == 0 {
+				t.Fatalf("enqueue repair: %d %s", response.Code, response.Body)
+			}
+			return job.ID
+		}
+		id := start()
+		if duplicate := start(); duplicate != id {
+			t.Fatalf("repair created duplicate job %d while %d was active", duplicate, id)
+		}
+		defer pool.Exec(context.Background(), `DELETE FROM river_job WHERE id=$1`, id)
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(context.Background())
+		job, err := client.JobGetTx(ctx, tx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := repairWorker.WorkJob(ctx, t, tx, job); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		status := request(http.MethodGet, fmt.Sprintf("/api/admin/regenerate/%d", id), nil)
+		if status.Code != http.StatusOK || !strings.Contains(status.Body.String(), `"state":"completed"`) {
+			t.Fatalf("repair status: %d %s", status.Code, status.Body)
+		}
 	}
 	// Deliberately invalid bytes let ingestion fail without depending on ffmpeg.
 	content := []byte(fmt.Sprintf("lifecycle integration: invalid image %d", time.Now().UnixNano()))
@@ -86,6 +129,20 @@ func TestLifecycleRetryDeletionAndReupload(t *testing.T) {
 		}
 	}
 	checkExists(http.StatusOK) // Queued originals already count as uploaded.
+	fileURL := "/files/originals/" + strings.ToUpper(id)
+	req := httptest.NewRequest(http.MethodGet, fileURL, nil)
+	req.Header.Set("Range", "bytes=0-4")
+	ranged := httptest.NewRecorder()
+	router.ServeHTTP(ranged, req)
+	if ranged.Code != http.StatusPartialContent || ranged.Body.String() != string(content[:5]) ||
+		ranged.Header().Get("Content-Type") != "application/octet-stream" || ranged.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("pending original range: %d %s %v", ranged.Code, ranged.Body, ranged.Header())
+	}
+	etag := ranged.Header().Get("ETag")
+	head := request(http.MethodHead, fileURL, nil)
+	if head.Code != http.StatusOK || head.Body.Len() != 0 || etag == "" || head.Header().Get("ETag") != etag {
+		t.Fatalf("file head: %d %v", head.Code, head.Header())
+	}
 	if response := request(http.MethodHead, "/api/media/00000000000000000000000000000000", nil); response.Code != http.StatusNotFound {
 		t.Fatalf("missing media existence: %d", response.Code)
 	}
@@ -126,9 +183,7 @@ func TestLifecycleRetryDeletionAndReupload(t *testing.T) {
 		t.Fatalf("terminal restarted: %v %v", started, err)
 	}
 	// A finishing job still owns its uniqueness slot. Repair must wait for it.
-	if response := request(http.MethodPost, "/api/admin/regenerate", nil); response.Code != 200 {
-		t.Fatal(response.Code)
-	}
+	runRepair()
 	_, status, _ = db.MediaLifecycle(ctx, pool, id)
 	if status != "failed" {
 		t.Fatal("repair requeued while River job still active")
@@ -136,9 +191,7 @@ func TestLifecycleRetryDeletionAndReupload(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE river_job SET state='cancelled', finalized_at=now() WHERE kind='process_media' AND args->>'key'=$1`, id); err != nil {
 		t.Fatal(err)
 	}
-	if response := request(http.MethodPost, "/api/admin/regenerate", nil); response.Code != 200 {
-		t.Fatalf("repair: %d %s", response.Code, response.Body)
-	}
+	runRepair()
 	_, status, err = db.MediaLifecycle(ctx, pool, id)
 	if err != nil || status != "queued" {
 		t.Fatalf("repair did not requeue: %s %v", status, err)
@@ -150,6 +203,13 @@ func TestLifecycleRetryDeletionAndReupload(t *testing.T) {
 		t.Fatalf("deleted detail: %d", response.Code)
 	}
 	checkExists(http.StatusNotFound) // Even before original-file cleanup finishes.
+	req = httptest.NewRequest(http.MethodGet, fileURL, nil)
+	req.Header.Set("If-None-Match", etag)
+	deletedFile := httptest.NewRecorder()
+	router.ServeHTTP(deletedFile, req)
+	if deletedFile.Code != http.StatusNotFound || deletedFile.Header().Get("Cache-Control") != "" {
+		t.Fatalf("deleted file revalidation: %d %v", deletedFile.Code, deletedFile.Header())
+	}
 	var cleanupJobs int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM river_job WHERE kind='cleanup_media' AND args->>'key'=$1`, id).Scan(&cleanupJobs); err != nil || cleanupJobs != 1 {
 		t.Fatalf("cleanup not durable: %d %v", cleanupJobs, err)
@@ -170,9 +230,7 @@ func TestLifecycleRetryDeletionAndReupload(t *testing.T) {
 	if err := store.PutOriginal(ctx, id, bytes.NewReader(content)); err != nil {
 		t.Fatal(err)
 	}
-	if response := request(http.MethodPost, "/api/admin/regenerate", nil); response.Code != 200 {
-		t.Fatalf("repair after cleanup failure: %d", response.Code)
-	}
+	runRepair()
 	if exists, err := db.MediaExists(ctx, pool, id); err != nil || exists {
 		t.Fatalf("deleted item resurrected: %v %v", exists, err)
 	}
