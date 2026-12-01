@@ -22,24 +22,22 @@ type metadataRecord struct {
 	Dates        []metadataDate `json:"dates"`
 }
 
-func (item metadataRecord) metadata(version int) (db.MediaMetadata, error) {
+func (item metadataRecord) metadata() (db.MediaMetadata, error) {
 	out := db.MediaMetadata{ID: item.ID, OriginalName: item.OriginalName, UploadedAt: item.UploadedAt, Tags: normalizeTags(item.Tags)}
 	if strings.TrimSpace(item.ID) == "" {
 		return out, fmt.Errorf("missing media ID")
 	}
-	if version >= 3 {
-		if item.NegativeTags == nil {
-			return out, fmt.Errorf("missing negative_tags for %s", item.ID)
-		}
-		out.NegativeTags = normalizeTags(item.NegativeTags)
-		positive := make(map[string]bool, len(out.Tags))
-		for _, tag := range out.Tags {
-			positive[tag] = true
-		}
-		for _, tag := range out.NegativeTags {
-			if tag == "tagme" || positive[tag] {
-				return out, fmt.Errorf("invalid rejected tag %q for %s", tag, item.ID)
-			}
+	if item.NegativeTags == nil {
+		return out, fmt.Errorf("missing negative_tags for %s", item.ID)
+	}
+	out.NegativeTags = normalizeTags(item.NegativeTags)
+	positive := make(map[string]bool, len(out.Tags))
+	for _, tag := range out.Tags {
+		positive[tag] = true
+	}
+	for _, tag := range out.NegativeTags {
+		if tag == "tagme" || positive[tag] {
+			return out, fmt.Errorf("invalid rejected tag %q for %s", tag, item.ID)
 		}
 	}
 	seenDates := make(map[string]bool, len(item.Dates))

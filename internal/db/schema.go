@@ -4,18 +4,22 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 )
 
-const schemaLock int64 = 731926484
+const (
+	schemaLock        int64 = 731926484
+	mainSchemaVersion       = 6
+)
 
 //go:embed schema.sql
 var schemaSQL string
 
-//go:embed schema_cleanup.sql
-var schemaCleanupSQL string
+//go:embed upgrade_from_main.sql
+var upgradeFromMainSQL string
 
 func bootstrapSchema(ctx context.Context, cfg *pgx.ConnConfig) error {
 	conn, err := pgx.ConnectConfig(ctx, cfg)
@@ -62,15 +66,21 @@ SELECT to_regclass(format('%I.media', current_schema())) IS NOT NULL AND NOT EXI
 			return err
 		}
 	}
+	if version != 0 && version != mainSchemaVersion && version != currentSchemaVersion {
+		return fmt.Errorf("unsupported schema version %d; reset the PostgreSQL volume before starting this version", version)
+	}
 	if version < currentSchemaVersion {
 		// Statistics workers acquire their lock before touching the migrated tables.
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsWorkerLock); err != nil {
 			return err
 		}
-		for _, sql := range []string{schemaSQL, classifierSchema, schemaCleanupSQL} {
-			if _, err := tx.Exec(ctx, sql); err != nil {
+		if version == mainSchemaVersion {
+			if _, err := tx.Exec(ctx, upgradeFromMainSQL); err != nil {
 				return err
 			}
+		}
+		if _, err := tx.Exec(ctx, schemaSQL); err != nil {
+			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO hidden_tag_filter (value) VALUES ('') ON CONFLICT DO NOTHING`); err != nil {
 			return err

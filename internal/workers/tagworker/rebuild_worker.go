@@ -2,45 +2,20 @@ package tagworker
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"era/booru/internal/db"
-	"era/booru/internal/queue"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
+
+	"era/booru/internal/queue"
 )
-
-type SyncWorker struct {
-	river.WorkerDefaults[queue.SyncTagStatsArgs]
-	DB *pgxpool.Pool
-}
-
-func (*SyncWorker) Timeout(*river.Job[queue.SyncTagStatsArgs]) time.Duration {
-	return 5 * time.Minute
-}
-
-func (w *SyncWorker) Work(ctx context.Context, _ *river.Job[queue.SyncTagStatsArgs]) error {
-	_, err := db.SyncDirtyTagStatistics(ctx, w.DB)
-	return err
-}
 
 type RebuildWorker struct {
 	river.WorkerDefaults[queue.RebuildTagStatisticsArgs]
-	DB *pgxpool.Pool
-}
-
-type FitWorker struct {
-	river.WorkerDefaults[queue.FitTagsArgs]
-	DB *pgxpool.Pool
-}
-
-func (*FitWorker) Timeout(*river.Job[queue.FitTagsArgs]) time.Duration { return 15 * time.Minute }
-
-func (w *FitWorker) Work(ctx context.Context, _ *river.Job[queue.FitTagsArgs]) error {
-	if err := db.RefreshClassifierPool(ctx, w.DB); err != nil {
-		return err
-	}
-	return fitBatch(ctx, w.DB, false)
+	DB     *pgxpool.Pool
+	Runner *Runner
 }
 
 func fitBatch(ctx context.Context, pool *pgxpool.Pool, rebuild bool) error {
@@ -62,11 +37,18 @@ func (w *RebuildWorker) Work(ctx context.Context, job *river.Job[queue.RebuildTa
 		return err
 	}
 	if err := fitBatch(ctx, w.DB, true); err != nil {
+		if errors.Is(err, db.ErrClassifierBusy) {
+			return river.JobSnooze(time.Second)
+		}
 		return err
 	}
 	done, err := db.FinishClassifierRebuild(ctx, w.DB, job.ID)
-	if err != nil || done {
+	if err != nil {
 		return err
+	}
+	if done {
+		w.Runner.NotifySync()
+		return nil
 	}
 	return river.JobSnooze(time.Second)
 }

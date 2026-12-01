@@ -11,16 +11,17 @@ import (
 	embed "era/booru/internal/embeddings"
 	"era/booru/internal/queue"
 	"era/booru/internal/search"
+	"era/booru/internal/workers/tagworker"
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 )
 
-func RegisterTagLearningRoutes(r *gin.Engine, pool *pgxpool.Pool, client *river.Client[pgx.Tx]) {
+func RegisterTagLearningRoutes(r *gin.Engine, pool *pgxpool.Pool, client *river.Client[pgx.Tx], notifier tagworker.Notifier) {
 	r.GET("/api/media/:id/tag-recommendations", tagRecommendationsHandler(pool))
-	r.POST("/api/media/:id/tag-feedback", tagFeedbackHandler(pool))
-	r.POST("/api/tags/feedback", tagFeedbackBatchHandler(pool))
+	r.POST("/api/media/:id/tag-feedback", tagFeedbackHandler(pool, notifier))
+	r.POST("/api/tags/feedback", tagFeedbackBatchHandler(pool, notifier))
 	r.GET("/api/settings/tag-statistics", tagStatisticsStatusHandler(pool))
 	r.POST("/api/settings/tag-statistics/rebuild", func(c *gin.Context) {
 		profile := c.Query("legacy_profile")
@@ -37,7 +38,7 @@ func RegisterTagLearningRoutes(r *gin.Engine, pool *pgxpool.Pool, client *river.
 	})
 }
 
-func tagFeedbackBatchHandler(pool *pgxpool.Pool) gin.HandlerFunc {
+func tagFeedbackBatchHandler(pool *pgxpool.Pool, notifier tagworker.Notifier) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var body struct {
 			IDs    []string `json:"ids"`
@@ -56,6 +57,9 @@ func tagFeedbackBatchHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 		if err != nil {
 			tagLearningError(c, err)
 			return
+		}
+		if notifier != nil {
+			notifier.NotifySync()
 		}
 		c.JSON(http.StatusOK, gin.H{"results": results})
 	}
@@ -76,7 +80,7 @@ func tagRecommendationsHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 	}
 }
 
-func tagFeedbackHandler(pool *pgxpool.Pool) gin.HandlerFunc {
+func tagFeedbackHandler(pool *pgxpool.Pool, notifier tagworker.Notifier) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var body struct {
 			Tag    string `json:"tag"`
@@ -89,6 +93,9 @@ func tagFeedbackHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 		if err := db.SetTagFeedback(c.Request.Context(), pool, id, strings.TrimSpace(body.Tag), body.Action); err != nil {
 			tagLearningError(c, err)
 			return
+		}
+		if notifier != nil {
+			notifier.NotifySync()
 		}
 		c.Status(http.StatusNoContent)
 	}

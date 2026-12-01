@@ -32,11 +32,9 @@ When rebuilding a library from originals, let the queued ingestion jobs finish
 before restoring an archive. Ingestion sets up the initial upload date and
 `tagme` marker.
 
-Versions 1 and 2 remain readable, including their date-only values. These older
-archives do not replace existing rejected feedback or filenames; assigning a
-positive tag still clears any contradictory rejection. Version 3 rejects missing
-rejection lists, contradictory positive/negative tags, malformed dates, and
-duplicate date names. Unsupported versions are rejected.
+Version 3 requires `negative_tags`, and rejects missing rejection lists,
+contradictory positive/negative tags, malformed dates, and duplicate date names.
+Unsupported versions are rejected.
 
 Restore commits validated chunks of up to 250 records. If a later record is
 invalid or the stream is damaged, the response and Settings report how many

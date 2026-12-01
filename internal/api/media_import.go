@@ -12,6 +12,7 @@ import (
 
 	embed "era/booru/internal/embeddings"
 	"era/booru/internal/storage"
+	"era/booru/internal/workers/tagworker"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
@@ -107,6 +108,10 @@ func readImportMetadata(reader *multipart.Reader, profile embed.Profile) ([]floa
 }
 
 func importMediaHandler(pool *pgxpool.Pool, store *storage.Store, client *river.Client[pgx.Tx], profile embed.Profile) gin.HandlerFunc {
+	return importMediaHandlerWith(pool, store, client, profile, nil)
+}
+
+func importMediaHandlerWith(pool *pgxpool.Pool, store *storage.Store, client *river.Client[pgx.Tx], profile embed.Profile, notifier tagworker.Notifier) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if profile.ID == "" {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "embeddings are unavailable"})
@@ -136,6 +141,6 @@ func importMediaHandler(pool *pgxpool.Pool, store *storage.Store, client *river.
 			c.JSON(http.StatusBadRequest, gin.H{"error": "expected exactly embedding and file parts"})
 			return
 		}
-		completeMediaUpload(c, pool, store, client, staged, contentType, originalName, vector, profile.ID)
+		completeMediaUpload(c, pool, store, client, notifier, staged, contentType, originalName, vector, profile.ID)
 	}
 }

@@ -36,6 +36,7 @@ type Server struct {
 	DBPool    *pgxpool.Pool
 	cancel    context.CancelFunc
 	batcher   *processing.FrameBatcher
+	tagRunner *tagworker.Runner
 	closeOnce sync.Once
 	closeErr  error
 	modelDone <-chan struct{}
@@ -54,28 +55,29 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 
 	workCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	var batcher *processing.FrameBatcher
+	var tagRunner *tagworker.Runner
 	success := false
 	defer func() {
 		if !success {
 			cancel()
+			tagRunner.Wait()
 			if batcher != nil {
 				batcher.Wait()
 			}
 			pool.Close()
 		}
 	}()
+	tagRunner = tagworker.NewRunner(pool)
 	workers := river.NewWorkers()
-	river.AddWorker(workers, &tagworker.SyncWorker{DB: pool})
-	river.AddWorker(workers, &tagworker.FitWorker{DB: pool})
-	river.AddWorker(workers, &tagworker.RebuildWorker{DB: pool})
+	river.AddWorker(workers, &tagworker.RebuildWorker{DB: pool, Runner: tagRunner})
 	river.AddWorker(workers, &mediaworker.CleanupWorker{Store: store, DB: pool})
-	river.AddWorker(workers, &mediaworker.RepairWorker{Store: store, DB: pool})
+	river.AddWorker(workers, &mediaworker.RepairWorker{Store: store, DB: pool, TagSync: tagRunner})
 	inference := processing.NewInferenceLimiter(cfg.InferenceConcurrency)
 	decode := processing.NewLimiter(cfg.DecodeConcurrency)
-	river.AddWorker(workers, &mediaworker.ProcessWorker{Store: store, DB: pool, Decode: decode})
+	river.AddWorker(workers, &mediaworker.ProcessWorker{Store: store, DB: pool, Decode: decode, TagSync: tagRunner})
 	if embed.Available() {
 		batcher = processing.NewFrameBatcher(workCtx, inference, cfg.EmbeddingBatchSize, time.Duration(cfg.EmbeddingBatchTargetMS)*time.Millisecond, embed.VisionEmbeddingsRGB24)
-		river.AddWorker(workers, &embedworker.ImageEmbedWorker{Store: store, DB: pool, Batcher: batcher, Decode: decode})
+		river.AddWorker(workers, &embedworker.ImageEmbedWorker{Store: store, DB: pool, Batcher: batcher, Decode: decode, TagSync: tagRunner})
 	}
 
 	riverClient, err := queue.NewClient(ctx, pool, workers, cfg.IngestConcurrency, cfg.EmbeddingConcurrency)
@@ -85,6 +87,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	if err := riverClient.Start(workCtx); err != nil {
 		return nil, err
 	}
+	tagRunner.Start(workCtx)
 
 	r := gin.New()
 	r.Use(api.GinLogger(), gin.Recovery(), api.CORSMiddleware())
@@ -104,21 +107,22 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	r.GET("/ready", ready)
 	r.HEAD("/ready", ready)
 	r.GET("/api/stats", api.MediaStatsHandler(pool))
-	api.RegisterMediaRoutes(r, pool, store, riverClient, inference, cfg.DevMode)
+	api.RegisterMediaRoutes(r, pool, store, riverClient, inference, tagRunner, cfg.DevMode)
 	api.RegisterTagRoutes(r, pool)
-	api.RegisterAdminRoutes(r, pool, riverClient, cfg.MetadataImport)
+	api.RegisterAdminRoutes(r, pool, riverClient, tagRunner, cfg.MetadataImport)
 	api.RegisterSettingsRoutes(r, pool)
-	api.RegisterTagLearningRoutes(r, pool, riverClient)
+	api.RegisterTagLearningRoutes(r, pool, riverClient, tagRunner)
 	api.RegisterStaticRoutes(r, cfg.DevMode)
 
 	s := &Server{
-		Router:  r,
-		Store:   store,
-		Cfg:     cfg,
-		Queue:   riverClient,
-		DBPool:  pool,
-		cancel:  cancel,
-		batcher: batcher,
+		Router:    r,
+		Store:     store,
+		Cfg:       cfg,
+		Queue:     riverClient,
+		DBPool:    pool,
+		cancel:    cancel,
+		batcher:   batcher,
+		tagRunner: tagRunner,
 	}
 	success = true
 	return s, nil
@@ -189,20 +193,20 @@ func (s *Server) Close() error {
 		cancel()
 		if err != nil {
 			forceCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			err = s.Queue.StopAndCancel(forceCtx)
+			forceErr := s.Queue.StopAndCancel(forceCtx)
 			cancel()
-			if err != nil {
-				s.closeErr = fmt.Errorf("stop River workers: %w", err)
-				return
+			if forceErr != nil {
+				s.closeErr = errors.Join(s.closeErr, fmt.Errorf("stop River workers: %w", forceErr))
 			}
 		}
 		s.cancel()
+		s.tagRunner.Wait()
 		if s.batcher != nil {
 			s.batcher.Wait()
 		}
 		if s.modelDone != nil {
 			<-s.modelDone
-			s.closeErr = embed.Close()
+			s.closeErr = errors.Join(s.closeErr, embed.Close())
 		}
 		s.DBPool.Close()
 	})

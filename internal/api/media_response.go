@@ -22,7 +22,7 @@ func mediaResponses(items []db.Media, previews bool) []mediaResponse {
 
 func newMediaResponse(m db.Media, preview bool) mediaResponse {
 	return mediaResponse{
-		ID: m.ID, OriginalName: m.OriginalName, URL: mediaURL(m.ID, preview),
+		ID: m.ID, OriginalName: m.OriginalName, URL: mediaURL(m.ID, m.Generation, preview),
 		Width: m.Width, Height: m.Height, Format: m.Format,
 	}
 }

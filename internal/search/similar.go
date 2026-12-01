@@ -64,18 +64,18 @@ func similarMediaByVector(ctx context.Context, pool *pgxpool.Pool, vectorName st
 
 	// Adding zero to the sort expression keeps PostgreSQL from matching the
 	// approximate index, including when it can incrementally sort by ID.
-	exactSQL := fmt.Sprintf(`SELECT m.id, m.original_name, m.format, m.width, m.height, m.duration, m.size, m.uploaded_at,
+	exactSQL := fmt.Sprintf(`SELECT m.id, m.generation, m.original_name, m.format, m.width, m.height, m.duration, m.size, m.uploaded_at,
        me.value <#> $1::halfvec(768) AS distance
 FROM media_embedding me JOIN media m ON m.id = me.media_id%s
 ORDER BY (me.value <#> $1::halfvec(768)) + 0, m.id LIMIT %s`, conditionSQL, limitPlaceholder)
 	if approximate && useVisionIndex {
 		knnSQL := fmt.Sprintf(`WITH knn AS MATERIALIZED (
-	SELECT m.id, m.original_name, m.format, m.width, m.height, m.duration, m.size, m.uploaded_at,
+	SELECT m.id, m.generation, m.original_name, m.format, m.width, m.height, m.duration, m.size, m.uploaded_at,
 	       (me.value <#> $1::halfvec(768)) AS distance
 	FROM media_embedding me JOIN media m ON m.id = me.media_id%s
 	ORDER BY me.value <#> $1::halfvec(768) LIMIT %s
 )
-SELECT id, original_name, format, width, height, duration, size, uploaded_at, distance
+SELECT id, generation, original_name, format, width, height, duration, size, uploaded_at, distance
 FROM knn ORDER BY distance, id`, conditionSQL, limitPlaceholder)
 		var items []db.Media
 		err := db.WithReadTx(ctx, pool, func(tx pgx.Tx) error {
@@ -94,6 +94,6 @@ FROM knn ORDER BY distance, id`, conditionSQL, limitPlaceholder)
 
 func scanSimilarRow(row pgx.Row, item *db.Media) (vectorCursor, error) {
 	var distance float64
-	err := row.Scan(&item.ID, &item.OriginalName, &item.Format, &item.Width, &item.Height, &item.Duration, &item.Size, &item.UploadedAt, &distance)
+	err := row.Scan(&item.ID, &item.Generation, &item.OriginalName, &item.Format, &item.Width, &item.Height, &item.Duration, &item.Size, &item.UploadedAt, &distance)
 	return vectorCursor{Distance: distance, ID: item.ID}, err
 }

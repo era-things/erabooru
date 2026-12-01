@@ -4,7 +4,6 @@ import (
 	"context"
 	"era/booru/internal/processing"
 	"errors"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -35,14 +34,9 @@ func NewClient(ctx context.Context, pool *pgxpool.Pool, workers *river.Workers, 
 		Queues: map[string]river.QueueConfig{
 			"process":     {MaxWorkers: ingestConcurrency},
 			"embed":       {MaxWorkers: embedConcurrency},
-			"tag_stats":   {MaxWorkers: 1},
 			"maintenance": {MaxWorkers: 1},
 		},
 		Workers: workers,
-		PeriodicJobs: []*river.PeriodicJob{
-			river.NewPeriodicJob(river.PeriodicInterval(3*time.Second), func() (river.JobArgs, *river.InsertOpts) { return SyncTagStatsArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true}),
-			river.NewPeriodicJob(river.PeriodicInterval(10*time.Second), func() (river.JobArgs, *river.InsertOpts) { return FitTagsArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true}),
-		},
 	}).WithDefaults())
 }
 
@@ -88,21 +82,6 @@ type RepairMediaArgs struct{}
 
 func (RepairMediaArgs) Kind() string { return "repair_media" }
 func (RepairMediaArgs) InsertOpts() river.InsertOpts {
-	return river.InsertOpts{Queue: "maintenance", MaxAttempts: 3, UniqueOpts: river.UniqueOpts{ByState: activeUniqueStates}}
-}
-
-type SyncTagStatsArgs struct{}
-
-func (SyncTagStatsArgs) Kind() string { return "sync_tag_statistics" }
-func (SyncTagStatsArgs) InsertOpts() river.InsertOpts {
-	// The next tick retries any work that remains in the dirty table.
-	return river.InsertOpts{Queue: "tag_stats", MaxAttempts: 1, UniqueOpts: river.UniqueOpts{ByState: activeUniqueStates}}
-}
-
-type FitTagsArgs struct{}
-
-func (FitTagsArgs) Kind() string { return "fit_tag_classifiers" }
-func (FitTagsArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: "maintenance", MaxAttempts: 3, UniqueOpts: river.UniqueOpts{ByState: activeUniqueStates}}
 }
 

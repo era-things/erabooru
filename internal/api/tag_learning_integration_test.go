@@ -86,16 +86,15 @@ func TestTagLearningEndpoints(t *testing.T) {
 	if _, err := db.SyncDirtyTagStatistics(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
+	tagRunner := tagworker.NewRunner(pool, tagworker.WithSyncDelay(50*time.Millisecond))
 	workers := river.NewWorkers()
-	river.AddWorker(workers, &tagworker.SyncWorker{DB: pool})
-	river.AddWorker(workers, &tagworker.FitWorker{DB: pool})
-	river.AddWorker(workers, &tagworker.RebuildWorker{DB: pool})
+	river.AddWorker(workers, &tagworker.RebuildWorker{DB: pool, Runner: tagRunner})
 	client, err := queue.NewClient(ctx, pool, workers, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r := gin.New()
-	RegisterTagLearningRoutes(r, pool, client)
+	RegisterTagLearningRoutes(r, pool, client, tagRunner)
 	r.GET("/api/media/ingestion", mediaIngestionHandler(pool))
 	r.GET("/api/tags/review", tagReviewHandler(pool, func() []string { return []string{"new-preview-profile", profile} }))
 	request := func(method, path, body string, want int) *httptest.ResponseRecorder {
@@ -115,7 +114,7 @@ func TestTagLearningEndpoints(t *testing.T) {
 		Media []mediaIngestionResponse `json:"media"`
 	}
 	if err := json.Unmarshal(progress.Body.Bytes(), &state); err != nil || len(state.Media) != 1 ||
-		state.Media[0].Status != "ready" || state.Media[0].Width != 10 || state.Media[0].URL != "/files/previews/"+ids[1] {
+		state.Media[0].Status != "ready" || state.Media[0].Width != 10 || state.Media[0].URL != "/files/previews/"+ids[1]+"?g=generation" {
 		t.Fatalf("ready upload progress: %s %v", progress.Body.String(), err)
 	}
 	request(http.MethodGet, "/api/tags/review?tag="+tag+"&cursor=invalid!", "", http.StatusBadRequest)
@@ -244,6 +243,12 @@ func TestTagLearningEndpoints(t *testing.T) {
 		t.Fatalf("duplicate rebuild jobs: %d, err=%v", jobs, err)
 	}
 	request(http.MethodGet, "/api/settings/tag-statistics", "", http.StatusOK)
+	runnerCtx, cancelRunner := context.WithCancel(ctx)
+	tagRunner.Start(runnerCtx)
+	defer func() {
+		cancelRunner()
+		tagRunner.Wait()
+	}()
 	if err := client.Start(ctx); err != nil {
 		t.Fatal(err)
 	}

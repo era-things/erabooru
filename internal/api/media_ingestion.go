@@ -22,7 +22,7 @@ func mediaIngestionHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Provide between 1 and 100 valid media IDs."})
 			return
 		}
-		rows, err := pool.Query(c.Request.Context(), `SELECT id,original_name,status,
+		rows, err := pool.Query(c.Request.Context(), `SELECT id,generation,original_name,status,
  COALESCE(format,''),COALESCE(width,0),COALESCE(height,0)
 FROM media WHERE id=ANY($1)`, ids)
 		if err != nil {
@@ -32,7 +32,7 @@ FROM media WHERE id=ANY($1)`, ids)
 		}
 		items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (mediaIngestionResponse, error) {
 			var m db.Media
-			err := row.Scan(&m.ID, &m.OriginalName, &m.Status, &m.Format, &m.Width, &m.Height)
+			err := row.Scan(&m.ID, &m.Generation, &m.OriginalName, &m.Status, &m.Format, &m.Width, &m.Height)
 			item := mediaIngestionResponse{mediaResponse: newMediaResponse(m, true), Status: m.Status}
 			if m.Status != "ready" {
 				item.URL = ""

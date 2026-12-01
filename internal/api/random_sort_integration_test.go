@@ -98,7 +98,7 @@ func TestRandomMediaSorting(t *testing.T) {
 		t.Fatalf("cross-seed cursor accepted: %v", err)
 	}
 	r := gin.New()
-	r.GET("/api/media/previews", listPreviewsHandler(pool, nil))
+	r.GET("/api/media/previews", listPreviewsHandler(pool, nil, nil))
 	request := func(query string, wantStatus int) *httptest.ResponseRecorder {
 		t.Helper()
 		res := httptest.NewRecorder()

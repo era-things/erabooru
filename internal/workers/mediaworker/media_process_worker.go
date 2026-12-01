@@ -22,6 +22,7 @@ import (
 	"era/booru/internal/processing"
 	"era/booru/internal/queue"
 	"era/booru/internal/storage"
+	"era/booru/internal/workers/tagworker"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -31,9 +32,10 @@ import (
 // ProcessWorker processes uploaded media objects.
 type ProcessWorker struct {
 	river.WorkerDefaults[queue.ProcessArgs]
-	Store  *storage.Store
-	DB     *pgxpool.Pool
-	Decode processing.Limiter
+	Store   *storage.Store
+	DB      *pgxpool.Pool
+	Decode  processing.Limiter
+	TagSync tagworker.Notifier
 }
 
 func (w *ProcessWorker) Work(ctx context.Context, job *river.Job[queue.ProcessArgs]) (retErr error) {
@@ -294,6 +296,9 @@ func (w *ProcessWorker) completeIngestion(ctx context.Context, item db.Media) (b
 			return false, err
 		}
 		err = tx.Commit(ctx)
+		if err == nil && w.TagSync != nil {
+			w.TagSync.NotifySync()
+		}
 		return err == nil, err
 	}
 	return false, tx.Commit(ctx)

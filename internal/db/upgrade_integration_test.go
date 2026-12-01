@@ -15,7 +15,7 @@ import (
 	pgvector "github.com/pgvector/pgvector-go"
 )
 
-func TestMigrateV6ToV7WithMismatchedVectorDims(t *testing.T) {
+func TestMigrateFromMainV6WithMismatchedVectorDims(t *testing.T) {
 	dsn := os.Getenv("TEST_DATABASE_DSN")
 	if dsn == "" {
 		t.Skip("set TEST_DATABASE_DSN to an isolated test database")
@@ -49,8 +49,8 @@ func TestMigrateV6ToV7WithMismatchedVectorDims(t *testing.T) {
 	parsed.RawQuery = q.Encode()
 	isolatedDSN := parsed.String()
 
-	// Seed a minimal v6 schema with both a valid 768-D vector and a mismatched-dimension vector,
-	// plus the deferred tag_review_changed trigger and classifier_pool_changed trigger.
+	// Seed the main (schema_version = 6) schema with both a valid 768-D vector and a mismatched-dimension vector,
+	// single-column tag indexes, tag_review_changed deferred triggers, and classifier_pool_changed trigger.
 	v6Pool, err := pgxpool.New(ctx, isolatedDSN)
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +68,9 @@ CREATE TABLE media (
 CREATE TABLE deleted_media (id text PRIMARY KEY, generation text NOT NULL, cleaned_at timestamptz);
 CREATE TABLE tag (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name text NOT NULL UNIQUE, type text NOT NULL DEFAULT 'user_tag');
 CREATE TABLE media_tag (media_id text NOT NULL REFERENCES media(id) ON DELETE CASCADE, tag_id bigint NOT NULL REFERENCES tag(id) ON DELETE CASCADE, PRIMARY KEY (media_id, tag_id));
+CREATE INDEX media_tag_tag_id_idx ON media_tag(tag_id);
 CREATE TABLE media_negative_tag (media_id text NOT NULL REFERENCES media(id) ON DELETE CASCADE, tag_id bigint NOT NULL REFERENCES tag(id) ON DELETE CASCADE, PRIMARY KEY (media_id, tag_id));
+CREATE INDEX media_negative_tag_tag_id_idx ON media_negative_tag(tag_id);
 CREATE TABLE media_date (media_id text NOT NULL REFERENCES media(id) ON DELETE CASCADE, name text NOT NULL, value date NOT NULL, PRIMARY KEY (media_id, name));
 CREATE TABLE embedding_space (id text PRIMARY KEY, model text NOT NULL, dimensions integer NOT NULL, distance text NOT NULL);
 INSERT INTO embedding_space (id, model, dimensions, distance) VALUES ('vision', 'siglip2-base', 768, 'inner_product');
@@ -83,29 +85,44 @@ CREATE TABLE media_embedding (
 	PRIMARY KEY (media_id, space_id)
 );
 CREATE INDEX media_embedding_vision_hnsw_idx ON media_embedding USING hnsw ((value::vector(768)) vector_ip_ops) WHERE space_id = 'vision' AND status = 'ready';
+CREATE INDEX media_embedding_sample ON media_embedding(space_id, profile, media_id) WHERE status='ready' AND value IS NOT NULL;
 CREATE TABLE hidden_tag_filter (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, value text NOT NULL UNIQUE, created_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE app_settings (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), active_hidden_filter_id bigint NOT NULL REFERENCES hidden_tag_filter(id));
 CREATE TABLE tag_statistics (tag_id bigint NOT NULL REFERENCES tag(id) ON DELETE CASCADE, space_id text NOT NULL REFERENCES embedding_space(id), positive_sum vector, positive_count bigint NOT NULL DEFAULT 0, negative_sum vector, negative_count bigint NOT NULL DEFAULT 0, profile text NOT NULL DEFAULT '', PRIMARY KEY (tag_id, space_id, profile));
-CREATE TABLE tag_statistics_state (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), initialized boolean NOT NULL DEFAULT true, rebuilt_at timestamptz);
+CREATE TABLE tag_statistics_state (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), initialized boolean NOT NULL DEFAULT true, rebuilt_at timestamptz, classifier_rebuild_id bigint, classifier_rebuilt_at timestamptz, pool_refreshed_at timestamptz NOT NULL DEFAULT now());
 INSERT INTO tag_statistics_state (singleton, initialized) VALUES (true, true);
-`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := v6Pool.Exec(ctx, classifierSchema); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := v6Pool.Exec(ctx, `
-CREATE TABLE IF NOT EXISTS tag_review_state (
-	singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-	revision bigint NOT NULL DEFAULT 0
+CREATE TABLE tag_classifier (
+	tag_id bigint NOT NULL REFERENCES tag(id) ON DELETE CASCADE,
+	space_id text NOT NULL REFERENCES embedding_space(id),
+	profile text NOT NULL CHECK (profile <> ''),
+	revision bigint NOT NULL DEFAULT 1,
+	processed bigint NOT NULL DEFAULT 0,
+	rebuild_target bigint NOT NULL DEFAULT 0,
+	due_at timestamptz NOT NULL DEFAULT now(),
+	last_error text,
+	weights vector(768),
+	bias double precision,
+	model_version int,
+	trained_at timestamptz,
+	pool_refreshed_at timestamptz,
+	positives int NOT NULL DEFAULT 0,
+	rejections int NOT NULL DEFAULT 0,
+	weak int NOT NULL DEFAULT 0,
+	PRIMARY KEY (tag_id, space_id, profile)
 );
-INSERT INTO tag_review_state(singleton) VALUES(true) ON CONFLICT DO NOTHING;
+CREATE TABLE classifier_pool_dirty (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton));
+CREATE OR REPLACE FUNCTION mark_classifier_pool_dirty() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	RETURN NULL;
+END $$;
+CREATE TRIGGER classifier_pool_changed AFTER INSERT OR DELETE OR UPDATE OF status, value, profile ON media_embedding FOR EACH ROW EXECUTE FUNCTION mark_classifier_pool_dirty();
+CREATE TABLE tag_review_state (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), revision bigint NOT NULL DEFAULT 0);
+INSERT INTO tag_review_state(singleton) VALUES(true);
 CREATE OR REPLACE FUNCTION invalidate_tag_review() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
 	UPDATE tag_review_state SET revision=revision+1 WHERE singleton;
 	RETURN NULL;
-END;
-$$;
+END $$;
 CREATE CONSTRAINT TRIGGER tag_review_changed AFTER INSERT OR UPDATE OR DELETE ON media_embedding
 	DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION invalidate_tag_review();
 `); err != nil {
@@ -121,7 +138,6 @@ INSERT INTO media (id, generation, status, format, width, height, size) VALUES
  ('bad-id', 'g2', 'ready', 'png', 10, 10, 10);`); err != nil {
 		t.Fatal(err)
 	}
-	// The v6 HNSW index already enforces dimensions on ready vision rows.
 	if _, err := v6Pool.Exec(ctx, `
 INSERT INTO media_embedding (media_id, space_id, generation, status, value, profile) VALUES
  ('valid-id', 'vision', 'g1', 'ready', $1::text::vector, 'p1'),
@@ -139,10 +155,9 @@ SELECT id, 'vision', 'p1', 1, 1 FROM tag WHERE name = 'v6-tag';`); err != nil {
 		t.Fatal(err)
 	}
 
-	// Upgrade via db.Open must succeed even when mismatched vectors trigger tag_review_changed.
 	upgraded, err := Open(ctx, &config.Config{PostgresDSN: isolatedDSN})
 	if err != nil {
-		t.Fatalf("v6 -> v7 upgrade failed: %v", err)
+		t.Fatalf("main v6 upgrade failed: %v", err)
 	}
 	defer upgraded.Close()
 
@@ -183,33 +198,8 @@ WHERE t.name = 'v6-tag' AND e.media_id = 'valid-id'`).Scan(&statsMatch, &refitPe
 	if dirtyTable == nil {
 		t.Fatalf("dirty_tag_statistics table missing after upgrade")
 	}
-
-	// Recreate the v8 queue with pending work and a stale aggregate.
-	if _, err := upgraded.Exec(ctx, `
-DROP TABLE dirty_tag_statistics;
-CREATE TABLE dirty_tag_statistics (tag_id bigint PRIMARY KEY REFERENCES tag(id) ON DELETE CASCADE);
-INSERT INTO dirty_tag_statistics SELECT id FROM tag WHERE name='v6-tag';
-UPDATE tag_statistics SET positive_sum=NULL;
-UPDATE schema_version SET version=8;`); err != nil {
-		t.Fatal(err)
-	}
-	cohortUpgrade, err := Open(ctx, &config.Config{PostgresDSN: isolatedDSN})
-	if err != nil {
-		t.Fatalf("v8 upgrade failed: %v", err)
-	}
-	defer cohortUpgrade.Close()
-	if err := cohortUpgrade.QueryRow(ctx, `
-SELECT s.positive_sum=e.value::vector, EXISTS (
- SELECT FROM dirty_tag_statistics d
- WHERE (d.tag_id,d.space_id,d.profile)=(s.tag_id,s.space_id,s.profile)
-)
-FROM tag_statistics s JOIN tag t ON t.id=s.tag_id
-JOIN media_embedding e ON e.space_id=s.space_id AND e.profile=s.profile
-WHERE t.name='v6-tag' AND e.media_id='valid-id'`).Scan(&statsMatch, &refitPending); err != nil || !statsMatch || !refitPending {
-		t.Fatalf("v8 upgrade lost statistics or pending work: statsMatch=%v pending=%v err=%v", statsMatch, refitPending, err)
-	}
 	var vipsPreview bool
-	if err := cohortUpgrade.QueryRow(ctx, `SELECT vips_preview FROM media WHERE id='valid-id'`).Scan(&vipsPreview); err != nil || vipsPreview {
+	if err := upgraded.QueryRow(ctx, `SELECT vips_preview FROM media WHERE id='valid-id'`).Scan(&vipsPreview); err != nil || vipsPreview {
 		t.Fatalf("existing previews should retain their FFmpeg provenance: vips=%v err=%v", vipsPreview, err)
 	}
 }

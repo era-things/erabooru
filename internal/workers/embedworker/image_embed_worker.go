@@ -19,6 +19,7 @@ import (
 	"era/booru/internal/processing"
 	"era/booru/internal/queue"
 	"era/booru/internal/storage"
+	"era/booru/internal/workers/tagworker"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -33,6 +34,7 @@ type ImageEmbedWorker struct {
 	DB      *pgxpool.Pool
 	Batcher *processing.FrameBatcher
 	Decode  processing.Limiter
+	TagSync tagworker.Notifier
 }
 
 func (w *ImageEmbedWorker) Work(ctx context.Context, job *river.Job[queue.EmbedArgs]) (retErr error) {
@@ -98,6 +100,10 @@ func (w *ImageEmbedWorker) Work(ctx context.Context, job *river.Job[queue.EmbedA
 	if err := db.CompleteEmbedding(ctx, w.DB, job.Args.Key, job.Args.Generation, job.Args.Space, pgv, profile.ID); err != nil {
 		log.Printf("Failed to save embedding to database: %v", err)
 		return err
+	}
+	if w.TagSync != nil {
+		w.TagSync.NotifySync()
+		w.TagSync.NotifyPool()
 	}
 
 	return nil

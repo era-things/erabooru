@@ -28,9 +28,9 @@ func serveMediaFile(pool *pgxpool.Pool, store *storage.Store, preview, devMode b
 		if !ok {
 			return
 		}
-		var format, generation string
-		err := pool.QueryRow(c.Request.Context(), `SELECT COALESCE(format, ''), generation FROM media WHERE id=$1`, id).
-			Scan(&format, &generation)
+		var format, generation, status string
+		err := pool.QueryRow(c.Request.Context(), `SELECT COALESCE(format, ''), generation, status FROM media WHERE id=$1`, id).
+			Scan(&format, &generation, &status)
 		if errors.Is(err, pgx.ErrNoRows) {
 			c.AbortWithStatus(http.StatusNotFound)
 			return
@@ -74,6 +74,9 @@ func serveMediaFile(pool *pgxpool.Pool, store *storage.Store, preview, devMode b
 		cacheControl := "no-cache"
 		if devMode {
 			cacheControl = "no-store"
+		} else if !preview && status == "ready" && generation != "" && c.Query("g") == generation {
+			// Originals are content-addressed; keep derived previews revalidatable until preview URLs are byte-versioned.
+			cacheControl = "private, max-age=31536000, immutable"
 		}
 		c.Header("Cache-Control", cacheControl)
 		// Originals are content-addressed. Previews can change within a generation.

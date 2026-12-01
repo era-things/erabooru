@@ -12,6 +12,7 @@ import (
 	embed "era/booru/internal/embeddings"
 	"era/booru/internal/queue"
 	"era/booru/internal/storage"
+	"era/booru/internal/workers/tagworker"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -19,8 +20,9 @@ import (
 
 type RepairWorker struct {
 	river.WorkerDefaults[queue.RepairMediaArgs]
-	Store *storage.Store
-	DB    *pgxpool.Pool
+	Store   *storage.Store
+	DB      *pgxpool.Pool
+	TagSync tagworker.Notifier
 }
 
 type RepairResult struct {
@@ -71,6 +73,9 @@ func (w *RepairWorker) Work(ctx context.Context, _ *river.Job[queue.RepairMediaA
 				result.Cleanup++
 			}
 		}
+	}
+	if result.Embedding > 0 && w.TagSync != nil {
+		w.TagSync.NotifySync()
 	}
 	return river.RecordOutput(ctx, result)
 }

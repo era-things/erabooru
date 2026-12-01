@@ -56,8 +56,8 @@ func TestLifecycleRetryDeletionAndReupload(t *testing.T) {
 		t.Fatal(err)
 	}
 	router := gin.New()
-	RegisterMediaRoutes(router, pool, store, client, processing.NewInferenceLimiter(1), false)
-	RegisterAdminRoutes(router, pool, client, config.MetadataImportLimits{})
+	RegisterMediaRoutes(router, pool, store, client, processing.NewInferenceLimiter(1), nil, false)
+	RegisterAdminRoutes(router, pool, client, nil, config.MetadataImportLimits{})
 	request := func(method, path string, body []byte) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, bytes.NewReader(body))
 		if method == http.MethodPost && path == "/api/media" {
@@ -139,6 +139,9 @@ func TestLifecycleRetryDeletionAndReupload(t *testing.T) {
 		t.Fatalf("pending original range: %d %s %v", ranged.Code, ranged.Body, ranged.Header())
 	}
 	etag := ranged.Header().Get("ETag")
+	if gotCC := ranged.Header().Get("Cache-Control"); gotCC != "no-cache" {
+		t.Fatalf("pending original Cache-Control=%q, want no-cache", gotCC)
+	}
 	head := request(http.MethodHead, fileURL, nil)
 	if head.Code != http.StatusOK || head.Body.Len() != 0 || etag == "" || head.Header().Get("ETag") != etag {
 		t.Fatalf("file head: %d %v", head.Code, head.Header())
@@ -306,5 +309,54 @@ func TestLifecycleRetryDeletionAndReupload(t *testing.T) {
 	}
 	if _, _, err := db.MediaLifecycle(ctx, pool, "00000000000000000000000000000000"); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatal(err)
+	}
+
+	// Ready media with matching ?g=<generation> serves immutable cache headers,
+	// populates the file metadata cache, and is immediately invalidated by delete.
+	readyGen, _, err := db.MediaLifecycle(ctx, pool, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutPreview(ctx, id, bytes.NewReader([]byte("preview-bytes"))); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteIngestionTx(ctx, tx, db.Media{ID: id, Generation: readyGen, Format: "png", Width: 10, Height: 10, Size: int64(len(content))}); err != nil {
+		tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	detailReady := request(http.MethodGet, "/api/media/"+id, nil)
+	if detailReady.Code != http.StatusOK {
+		t.Fatalf("ready detail: %d %s", detailReady.Code, detailReady.Body)
+	}
+	var readyBody struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(detailReady.Body.Bytes(), &readyBody); err != nil || readyBody.URL != "/files/originals/"+id+"?g="+readyGen {
+		t.Fatalf("expected generation-stamped original url, got %q (%v)", readyBody.URL, err)
+	}
+	immutableOrig := request(http.MethodGet, readyBody.URL, nil)
+	if immutableOrig.Code != http.StatusOK || immutableOrig.Header().Get("Cache-Control") != "private, max-age=31536000, immutable" {
+		t.Fatalf("immutable original: code=%d cc=%q", immutableOrig.Code, immutableOrig.Header().Get("Cache-Control"))
+	}
+	revalidatablePrev := request(http.MethodGet, "/files/previews/"+id+"?g="+readyGen, nil)
+	if revalidatablePrev.Code != http.StatusOK || revalidatablePrev.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatalf("revalidatable preview: code=%d cc=%q", revalidatablePrev.Code, revalidatablePrev.Header().Get("Cache-Control"))
+	}
+	noGenOrig := request(http.MethodGet, "/files/originals/"+id, nil)
+	if noGenOrig.Code != http.StatusOK || noGenOrig.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatalf("unversioned original: code=%d cc=%q", noGenOrig.Code, noGenOrig.Header().Get("Cache-Control"))
+	}
+	if response := request(http.MethodDelete, "/api/media/"+id, nil); response.Code != http.StatusNoContent {
+		t.Fatalf("delete cached media: %d", response.Code)
+	}
+	if afterDelete := request(http.MethodGet, readyBody.URL, nil); afterDelete.Code != http.StatusNotFound {
+		t.Fatalf("deleted media still served: %d", afterDelete.Code)
 	}
 }

@@ -1,11 +1,9 @@
 package api
 
 import (
-	"container/list"
 	"context"
 	"log"
 	"strings"
-	"sync"
 	"time"
 
 	embed "era/booru/internal/embeddings"
@@ -17,62 +15,29 @@ type textEmbeddingCacheKey struct {
 	query   string
 }
 
-type textEmbeddingCacheEntry struct {
-	key    textEmbeddingCacheKey
-	vector []float32
-}
-
 type textEmbeddingCache struct {
-	mu       sync.Mutex
-	capacity int
-	entries  map[textEmbeddingCacheKey]*list.Element
-	order    *list.List
-	profile  func() string
-	embed    func(string) ([]float32, error)
+	lru     *lruCache[textEmbeddingCacheKey, []float32]
+	profile func() string
+	embed   func(string) ([]float32, error)
 }
 
 func newTextEmbeddingCache(capacity int, profile func() string, embedFn func(string) ([]float32, error)) *textEmbeddingCache {
 	return &textEmbeddingCache{
-		capacity: capacity,
-		entries:  make(map[textEmbeddingCacheKey]*list.Element),
-		order:    list.New(),
-		profile:  profile,
-		embed:    embedFn,
+		lru:     newLRUCache[textEmbeddingCacheKey, []float32](capacity),
+		profile: profile,
+		embed:   embedFn,
 	}
 }
 
 func (c *textEmbeddingCache) get(key textEmbeddingCacheKey) ([]float32, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if elem, ok := c.entries[key]; ok {
-		c.order.MoveToFront(elem)
-		return elem.Value.(textEmbeddingCacheEntry).vector, true
-	}
-	return nil, false
+	return c.lru.get(key)
 }
 
 func (c *textEmbeddingCache) put(key textEmbeddingCacheKey, vector []float32) {
-	if c.capacity <= 0 || len(vector) == 0 {
+	if len(vector) == 0 {
 		return
 	}
-	stored := append([]float32(nil), vector...)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if elem, ok := c.entries[key]; ok {
-		elem.Value = textEmbeddingCacheEntry{key: key, vector: stored}
-		c.order.MoveToFront(elem)
-		return
-	}
-	elem := c.order.PushFront(textEmbeddingCacheEntry{key: key, vector: stored})
-	c.entries[key] = elem
-	for c.order.Len() > c.capacity {
-		oldest := c.order.Back()
-		if oldest == nil {
-			break
-		}
-		c.order.Remove(oldest)
-		delete(c.entries, oldest.Value.(textEmbeddingCacheEntry).key)
-	}
+	c.lru.put(key, append([]float32(nil), vector...))
 }
 
 func (c *textEmbeddingCache) resolve(ctx context.Context, limiter *processing.InferenceLimiter, text string) ([]float32, error) {

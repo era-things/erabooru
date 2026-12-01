@@ -17,6 +17,7 @@ import (
 	"era/booru/internal/queue"
 	"era/booru/internal/search"
 	"era/booru/internal/storage"
+	"era/booru/internal/workers/tagworker"
 	pgvector "github.com/pgvector/pgvector-go"
 
 	"github.com/gin-gonic/gin"
@@ -25,20 +26,21 @@ import (
 	"github.com/riverqueue/river"
 )
 
-func RegisterMediaRoutes(r *gin.Engine, pool *pgxpool.Pool, store *storage.Store, queueClient *river.Client[pgx.Tx], limiter *processing.InferenceLimiter, devMode bool) {
+func RegisterMediaRoutes(r *gin.Engine, pool *pgxpool.Pool, store *storage.Store, queueClient *river.Client[pgx.Tx], limiter *processing.InferenceLimiter, notifier tagworker.Notifier, devMode bool) {
 	textCache := newTextEmbeddingCache(256, func() string { return embed.ActiveProfile().ID }, embed.TextEmbedding)
-	r.GET("/api/media", listCommon(false, pool, limiter, textCache))
-	r.GET("/api/media/previews", listCommon(true, pool, limiter, textCache))
+	r.GET("/api/media/previews", listPreviewsHandler(pool, limiter, textCache))
 	r.GET("/api/media/ingestion", mediaIngestionHandler(pool))
 	r.GET("/api/media/:id", getMediaHandler(pool))
 	r.HEAD("/api/media/:id", headMediaHandler(pool))
 	r.GET("/api/media/:id/similar", similarMediaByIDHandler(pool))
-	r.POST("/api/media", uploadMediaHandler(pool, store, queueClient))
-	r.POST("/api/media/import", func(c *gin.Context) { importMediaHandler(pool, store, queueClient, embed.ActiveProfile())(c) })
+	r.POST("/api/media", uploadMediaHandlerWith(pool, store, queueClient, notifier))
+	r.POST("/api/media/import", func(c *gin.Context) {
+		importMediaHandlerWith(pool, store, queueClient, embed.ActiveProfile(), notifier)(c)
+	})
 	r.GET("/api/embeddings/profile", func(c *gin.Context) { embeddingProfileHandler(embed.ActiveProfile())(c) })
-	r.POST("/api/media/:id/tags", updateMediaTagsHandler(pool))
+	r.POST("/api/media/:id/tags", updateMediaTagsHandler(pool, notifier))
 	r.POST("/api/media/:id/dates", updateMediaDatesHandler(pool))
-	r.DELETE("/api/media/:id", deleteMediaHandler(pool, queueClient))
+	r.DELETE("/api/media/:id", deleteMediaHandler(pool, queueClient, notifier))
 	originals := serveMediaFile(pool, store, false, devMode)
 	previews := serveMediaFile(pool, store, true, devMode)
 	r.GET("/files/originals/:id", originals)
@@ -47,30 +49,15 @@ func RegisterMediaRoutes(r *gin.Engine, pool *pgxpool.Pool, store *storage.Store
 	r.HEAD("/files/previews/:id", previews)
 }
 
-func listMediaHandler(pool *pgxpool.Pool, limiter *processing.InferenceLimiter) gin.HandlerFunc {
-	return listCommon(false, pool, limiter, newTextEmbeddingCache(256, func() string { return embed.ActiveProfile().ID }, embed.TextEmbedding))
-}
-
-func listPreviewsHandler(pool *pgxpool.Pool, limiter *processing.InferenceLimiter) gin.HandlerFunc {
-	return listCommon(true, pool, limiter, newTextEmbeddingCache(256, func() string { return embed.ActiveProfile().ID }, embed.TextEmbedding))
-}
-
 func mediaSearchQueries(params url.Values) (tags, vector string, random bool) {
 	tags = strings.TrimSpace(params.Get("q"))
 	if params.Get("sort") == "random" {
 		return tags, "", true
 	}
-	vector = strings.TrimSpace(params.Get("vector_q"))
-	if params.Get("vector") == "1" && vector == "" {
-		vector = tags
-		if !params.Has("vector_q") {
-			tags = ""
-		}
-	}
-	return tags, vector, false
+	return tags, strings.TrimSpace(params.Get("vector_q")), false
 }
 
-func listCommon(previews bool, pool *pgxpool.Pool, limiter *processing.InferenceLimiter, textCache *textEmbeddingCache) gin.HandlerFunc {
+func listPreviewsHandler(pool *pgxpool.Pool, limiter *processing.InferenceLimiter, textCache *textEmbeddingCache) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		params := c.Request.URL.Query()
 		tagQuery, vectorQuery, randomSort := mediaSearchQueries(params)
@@ -172,7 +159,7 @@ func listCommon(previews bool, pool *pgxpool.Pool, limiter *processing.Inference
 				return
 			}
 		}
-		c.JSON(http.StatusOK, gin.H{"media": mediaResponses(items, previews), "next_cursor": nextCursor})
+		c.JSON(http.StatusOK, gin.H{"media": mediaResponses(items, true), "next_cursor": nextCursor})
 	}
 }
 
@@ -220,7 +207,7 @@ func getMediaHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 			return
 		}
 
-		url := mediaURL(id, false)
+		url := mediaURL(id, item.Generation, false)
 		dates := make([]gin.H, 0, len(item.Dates))
 		for _, date := range item.Dates {
 			dates = append(dates, gin.H{"name": date.Name, "value": date.Value})
@@ -310,6 +297,10 @@ func similarMediaByIDHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 }
 
 func uploadMediaHandler(pool *pgxpool.Pool, store *storage.Store, queueClient *river.Client[pgx.Tx]) gin.HandlerFunc {
+	return uploadMediaHandlerWith(pool, store, queueClient, nil)
+}
+
+func uploadMediaHandlerWith(pool *pgxpool.Pool, store *storage.Store, queueClient *river.Client[pgx.Tx], notifier tagworker.Notifier) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		reader, err := c.Request.MultipartReader()
 		if err != nil {
@@ -336,13 +327,13 @@ func uploadMediaHandler(pool *pgxpool.Pool, store *storage.Store, queueClient *r
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "expected exactly one file part"})
 			return
 		}
-		completeMediaUpload(c, pool, store, queueClient, staged, contentType, originalName, nil, "")
+		completeMediaUpload(c, pool, store, queueClient, notifier, staged, contentType, originalName, nil, "")
 	}
 }
 
 // File installation and rollback cleanup share the per-ID transaction lock with
 // deletion and repair. Streaming and multipart validation happen before locking.
-func completeMediaUpload(c *gin.Context, pool *pgxpool.Pool, store *storage.Store, queueClient *river.Client[pgx.Tx], staged *storage.StagedOriginal, contentType, originalName string, vector []float32, profile string) {
+func completeMediaUpload(c *gin.Context, pool *pgxpool.Pool, store *storage.Store, queueClient *river.Client[pgx.Tx], notifier tagworker.Notifier, staged *storage.StagedOriginal, contentType, originalName string, vector []float32, profile string) {
 	ctx := c.Request.Context()
 	id := staged.ID
 	tx, err := pool.Begin(ctx)
@@ -394,6 +385,10 @@ func completeMediaUpload(c *gin.Context, pool *pgxpool.Pool, store *storage.Stor
 		return
 	}
 	committed = true
+	if created && vector != nil && notifier != nil {
+		notifier.NotifySync()
+		notifier.NotifyPool()
+	}
 	status := http.StatusCreated
 	if !created {
 		status = http.StatusOK
@@ -419,7 +414,7 @@ func embeddingAvailability(item db.Media) string {
 	return "missing" // Settled media with no job; repair can schedule it.
 }
 
-func updateMediaTagsHandler(pool *pgxpool.Pool) gin.HandlerFunc {
+func updateMediaTagsHandler(pool *pgxpool.Pool, notifier tagworker.Notifier) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var body struct {
 			Tags []string `json:"tags"`
@@ -439,6 +434,9 @@ func updateMediaTagsHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 			log.Printf("update media tags %s: %v", id, err)
 			c.AbortWithStatus(http.StatusInternalServerError)
 			return
+		}
+		if notifier != nil {
+			notifier.NotifySync()
 		}
 		c.Status(http.StatusOK)
 	}
@@ -487,7 +485,7 @@ func updateMediaDatesHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 	}
 }
 
-func deleteMediaHandler(pool *pgxpool.Pool, client *river.Client[pgx.Tx]) gin.HandlerFunc {
+func deleteMediaHandler(pool *pgxpool.Pool, client *river.Client[pgx.Tx], notifier tagworker.Notifier) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id, ok := idParam(c)
 		if !ok {
@@ -520,13 +518,21 @@ func deleteMediaHandler(pool *pgxpool.Pool, client *river.Client[pgx.Tx]) gin.Ha
 			c.AbortWithStatus(http.StatusInternalServerError)
 			return
 		}
+		if notifier != nil {
+			notifier.NotifySync()
+			notifier.NotifyPool()
+		}
 		c.Status(http.StatusNoContent)
 	}
 }
 
-func mediaURL(id string, preview bool) string {
+func mediaURL(id, generation string, preview bool) string {
+	base := "/files/originals/" + id
 	if preview {
-		return "/files/previews/" + id
+		base = "/files/previews/" + id
 	}
-	return "/files/originals/" + id
+	if generation != "" {
+		return base + "?g=" + generation
+	}
+	return base
 }

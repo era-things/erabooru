@@ -71,7 +71,7 @@ func TestMetadataExportImportRoundTrip(t *testing.T) {
 	}
 	r := gin.New()
 	r.GET("/export", exportTagsHandler(pool))
-	r.POST("/import", importTagsHandler(pool, config.MetadataImportLimits{}))
+	r.POST("/import", importTagsHandler(pool, nil, config.MetadataImportLimits{}))
 	export := func() (int, map[string]metadataRecord) {
 		t.Helper()
 		res := httptest.NewRecorder()
@@ -167,23 +167,13 @@ func TestMetadataExportImportRoundTrip(t *testing.T) {
 			t.Fatalf("derived statistics: count=%d err=%v", count, err)
 		}
 	}
-	legacy := before[id]
-	legacy.Dates = append([]metadataDate(nil), legacy.Dates...)
-	legacy.NegativeTags = nil
-	legacy.OriginalName = nil
-	legacy.UploadedAt = nil
-	legacy.Dates[0].Value = "2021-02-03"
-	importItems(2, http.StatusOK, legacy)
-	_, afterLegacy := export()
-	if !reflect.DeepEqual(before[id].NegativeTags, afterLegacy[id].NegativeTags) || *afterLegacy[id].OriginalName != "original.png" {
-		t.Fatal("legacy import lost metadata")
-	}
 	invalid := before[id]
 	invalid.NegativeTags = []string{positive}
 	importItems(3, http.StatusBadRequest, invalid)
+	importItems(2, http.StatusBadRequest, before[id])
 	importItems(99, http.StatusBadRequest, before[id])
 	_, afterInvalid := export()
-	if !reflect.DeepEqual(afterLegacy, afterInvalid) {
+	if !reflect.DeepEqual(before[id], afterInvalid[id]) {
 		t.Fatal("invalid import modified metadata")
 	}
 	clear := before[id]
@@ -203,12 +193,20 @@ func TestMetadataExportImportRoundTrip(t *testing.T) {
 	importItems(3, http.StatusOK, metadataRecord{ID: id + "-missing", NegativeTags: []string{}})
 
 	importItems(3, http.StatusOK, before[id])
-	first, last := legacy, legacy
-	first.OriginalName = &changedName
-	first.UploadedAt = &date
-	first.Tags = []string{negative}
-	last.Dates = nil
-	importItems(2, http.StatusOK, first, last)
+	first := metadataRecord{
+		ID:           id,
+		OriginalName: &changedName,
+		UploadedAt:   &date,
+		Tags:         []string{negative},
+		NegativeTags: []string{positive},
+		Dates:        []metadataDate{{"upload", "2021-02-03"}},
+	}
+	last := metadataRecord{
+		ID:           id,
+		Tags:         []string{positive},
+		NegativeTags: []string{},
+	}
+	importItems(3, http.StatusOK, first, last)
 	_, afterDuplicates := export()
 	got := afterDuplicates[id]
 	if got.OriginalName == nil || *got.OriginalName != changedName ||

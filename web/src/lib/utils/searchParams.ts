@@ -9,16 +9,14 @@ export interface SearchParamsOptions {
 }
 
 export function parseSearchParams(params: URLSearchParams) {
-	const rawQuery = (params.get('q') ?? '').trim();
-	const vectorFlag = params.get('vector') === '1';
-	const vectorText = (params.get('vector_q') ?? '').trim();
+	const query = (params.get('q') ?? '').trim();
 	const random = params.get('sort') === 'random';
-	const legacyVector = !random && vectorFlag && !vectorText;
+	const vectorQuery = random ? ':random' : (params.get('vector_q') ?? '').trim();
 	const rawSize = params.get('page_size') ?? '';
 	const size = /^[+-]?\d+$/.test(rawSize) ? Number(rawSize) : 0;
 	return {
-		query: legacyVector && !params.has('vector_q') ? '' : rawQuery,
-		vectorQuery: random ? ':random' : legacyVector ? rawQuery : vectorText,
+		query,
+		vectorQuery,
 		seed: params.get('seed') ?? '',
 		pageSize: Number.isSafeInteger(size) && size > 0 ? Math.min(size, PAGE_SIZE) : PAGE_SIZE
 	};

@@ -10,9 +10,8 @@ func TestMediaSearchQueries(t *testing.T) {
 		query, tags, vector string
 		random              bool
 	}{
-		{"q=tag&vector=1", "", "tag", false},
-		{"q=tag&vector=1&vector_q=", "tag", "tag", false},
-		{"q=tag&vector=1&vector_q=++", "tag", "tag", false},
+		{"q=tag&vector=1&vector_q=forest", "tag", "forest", false},
+		{"q=tag&vector=1", "tag", "", false},
 		{"q=tag&vector_q=forest", "tag", "forest", false},
 		{"q=tag&vector_q=++", "tag", "", false},
 		{"q=tag&vector=1&vector_q=forest&sort=random&seed=saved", "tag", "", true},

@@ -106,7 +106,7 @@ func TagReviewMedia(ctx context.Context, pool any, tag, profile, filter string, 
 		limitPlaceholder := fmt.Sprintf("$%d", len(args))
 
 		// The bias-adjusted sort expression keeps cursor pages on an exact scan.
-		exactSQL := fmt.Sprintf(`SELECT m.id, m.original_name, m.format, m.width, m.height,
+		exactSQL := fmt.Sprintf(`SELECT m.id, m.generation, m.original_name, m.format, m.width, m.height,
        ((e.value <#> $1::halfvec(768)) - $2::float8) AS distance
 FROM media_embedding e
 JOIN media m ON m.id = e.media_id%s
@@ -184,6 +184,6 @@ WHERE t.name = $1 AND t.name <> 'tagme'
 
 func scanTagReviewRow(row pgx.Row, m *db.Media) (vectorCursor, error) {
 	var distance float64
-	err := row.Scan(&m.ID, &m.OriginalName, &m.Format, &m.Width, &m.Height, &distance)
+	err := row.Scan(&m.ID, &m.Generation, &m.OriginalName, &m.Format, &m.Width, &m.Height, &distance)
 	return vectorCursor{Distance: distance, ID: m.ID}, err
 }

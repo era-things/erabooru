@@ -109,6 +109,18 @@ func FinishClassifierRebuild(ctx context.Context, pool *pgxpool.Pool, id int64) 
 	return err == nil && res.RowsAffected() == 1, err
 }
 
+// NextClassifierWorkAt reports the earliest timestamp when a pending classifier
+// or dirty contrast pool refresh becomes due, or nil when all work is caught up.
+func NextClassifierWorkAt(ctx context.Context, pool *pgxpool.Pool) (*time.Time, error) {
+	var next *time.Time
+	err := pool.QueryRow(ctx, `SELECT LEAST(
+ (SELECT min(due_at) FROM tag_classifier WHERE space_id=$1 AND processed<revision),
+ (SELECT CASE WHEN EXISTS(SELECT FROM classifier_pool_dirty)
+  THEN pool_refreshed_at + interval '6 hours' END FROM tag_statistics_state)
+)`, DefaultEmbeddingSpace).Scan(&next)
+	return next, err
+}
+
 type classifierSnapshot struct {
 	tagID, revision int64
 	profile         string
@@ -188,6 +200,11 @@ func (s *classifierSnapshot) read(ctx context.Context, tx pgx.Tx, rebuild bool) 
 	return rows.Err()
 }
 
+// ClassifierLeaseLock serializes classifier fitting across background workers.
+const ClassifierLeaseLock int64 = 731926482
+
+var ErrClassifierBusy = errors.New("classifier fit already in progress")
+
 // FitNextClassifier holds only a worker lease during optimization. Source
 // transactions remain independent. Publication compares the captured revision.
 func FitNextClassifier(ctx context.Context, pool *pgxpool.Pool, rebuild bool) (bool, error) {
@@ -196,15 +213,17 @@ func FitNextClassifier(ctx context.Context, pool *pgxpool.Pool, rebuild bool) (b
 		return false, err
 	}
 	defer conn.Release()
-	const lease int64 = 731926482
 	var locked bool
-	if err = conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, lease).Scan(&locked); err != nil || !locked {
+	if err = conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, ClassifierLeaseLock).Scan(&locked); err != nil {
 		return false, err
+	}
+	if !locked {
+		return false, ErrClassifierBusy
 	}
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		if _, err := conn.Exec(cleanup, `SELECT pg_advisory_unlock($1)`, lease); err != nil {
+		if _, err := conn.Exec(cleanup, `SELECT pg_advisory_unlock($1)`, ClassifierLeaseLock); err != nil {
 			conn.Hijack().Close(cleanup)
 		}
 	}()

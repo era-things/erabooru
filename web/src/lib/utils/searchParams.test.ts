@@ -40,9 +40,8 @@ describe('search sorting parameters', () => {
 		});
 	});
 	it.each([
-		['q=tag&vector=1', '', 'tag'],
-		['q=tag&vector=1&vector_q=', 'tag', 'tag'],
-		['q=tag&vector=1&vector_q=++', 'tag', 'tag'],
+		['q=tag&vector=1&vector_q=forest', 'tag', 'forest'],
+		['q=tag&vector=1', 'tag', ''],
 		['q=tag&vector_q=forest', 'tag', 'forest'],
 		['q=tag&vector_q=++', 'tag', '']
 	])('parses %s with the same tag and vector queries as the API', (url, query, vectorQuery) => {

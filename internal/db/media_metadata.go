@@ -54,32 +54,23 @@ FROM media m ORDER BY m.id`)
 
 type metadataPatch struct {
 	MediaMetadata
-	clearRejected map[string]struct{}
-	records       int
+	records int
 }
 
 // Keep the sequential effects of duplicate records while writing one patch per
-// media ID. Omitted fields and intermediate positive tags can affect the result.
+// media ID. Omitted optional fields preserve earlier values.
 func mergeMetadata(items []MediaMetadata) map[string]*metadataPatch {
 	patches := make(map[string]*metadataPatch, len(items))
 	for _, item := range items {
 		patch := patches[item.ID]
 		if patch == nil {
-			patch = &metadataPatch{clearRejected: make(map[string]struct{})}
+			patch = &metadataPatch{}
 			patches[item.ID] = patch
 		}
 		patch.records++
-		patch.Tags, patch.Dates = item.Tags, item.Dates
+		patch.Tags, patch.NegativeTags, patch.Dates = item.Tags, item.NegativeTags, item.Dates
 		if item.OriginalName != nil {
 			patch.OriginalName = item.OriginalName
-		}
-		if item.NegativeTags != nil {
-			patch.NegativeTags = item.NegativeTags
-			clear(patch.clearRejected)
-		} else {
-			for _, name := range item.Tags {
-				patch.clearRejected[name] = struct{}{}
-			}
 		}
 		if item.UploadedAt != nil {
 			patch.UploadedAt = item.UploadedAt
@@ -160,25 +151,20 @@ func applyMetadataPatches(ctx context.Context, tx pgx.Tx, ids []string, patches 
 		patch := patches[id]
 		allTags = append(allTags, patch.Tags...)
 		allTags = append(allTags, patch.NegativeTags...)
-		allTags = slices.AppendSeq(allTags, maps.Keys(patch.clearRejected))
 	}
 	tagIDs, err := resolveTagIDsTx(ctx, tx, allTags)
 	if err != nil {
 		return err
 	}
-	var positive, negative, clearRejected mediaTagLinks
-	var replaceRejected, dateIDs, dateNames []string
+	var positive, negative mediaTagLinks
+	var dateIDs, dateNames []string
 	var dateValues []pgtype.Date
 	names := make([]*string, 0, len(ids))
 	timestamps := make([]*time.Time, 0, len(ids))
 	for _, id := range ids {
 		patch := patches[id]
 		positive.add(id, patch.Tags, tagIDs)
-		if patch.NegativeTags != nil {
-			replaceRejected = append(replaceRejected, id)
-			negative.add(id, patch.NegativeTags, tagIDs)
-		}
-		clearRejected.add(id, slices.Collect(maps.Keys(patch.clearRejected)), tagIDs)
+		negative.add(id, patch.NegativeTags, tagIDs)
 		names = append(names, patch.OriginalName)
 		timestamps = append(timestamps, patch.UploadedAt)
 		for _, date := range patch.Dates {
@@ -190,15 +176,8 @@ func applyMetadataPatches(ctx context.Context, tx pgx.Tx, ids []string, patches 
 	if err := replaceMediaTagLinksTx(ctx, tx, "media_tag", ids, positive); err != nil {
 		return err
 	}
-	if err := replaceMediaTagLinksTx(ctx, tx, "media_negative_tag", replaceRejected, negative); err != nil {
+	if err := replaceMediaTagLinksTx(ctx, tx, "media_negative_tag", ids, negative); err != nil {
 		return err
-	}
-	if len(clearRejected.mediaIDs) > 0 {
-		if _, err := tx.Exec(ctx, `DELETE FROM media_negative_tag n
-USING unnest($1::text[], $2::bigint[]) AS x(media_id, tag_id)
-WHERE n.media_id=x.media_id AND n.tag_id=x.tag_id`, clearRejected.mediaIDs, clearRejected.tagIDs); err != nil {
-			return err
-		}
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM media_date WHERE media_id=ANY($1)`, ids); err != nil {
 		return err

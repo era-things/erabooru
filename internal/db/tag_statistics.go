@@ -19,9 +19,6 @@ const (
 	dirtyTagBatchSize             = 128
 )
 
-//go:embed tag_classifiers.sql
-var classifierSchema string
-
 var ErrInvalidTagFeedback = errors.New("invalid tag feedback")
 
 func ensureTagStatisticsInitialized(ctx context.Context, pool *pgxpool.Pool) error {
@@ -181,6 +178,12 @@ SELECT d.tag_id, d.space_id, d.profile
 FROM unnest($1::bigint[], $2::text[], $3::text[]) d(tag_id, space_id, profile)
 ORDER BY d.tag_id, d.space_id, d.profile`+updateDirtyTagStatistics, tagIDs, spaces, profiles)
 	return err
+}
+
+func HasDirtyTagStatistics(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
+	var pending bool
+	err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM dirty_tag_statistics)`).Scan(&pending)
+	return pending, err
 }
 
 // SyncDirtyTagStatistics recomputes dirty aggregates in batches until no more

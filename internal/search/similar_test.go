@@ -137,8 +137,8 @@ func TestQueryVectorShortlistFallsBackOnUnderfill(t *testing.T) {
 	err = db.WithReadTx(ctx, pool, func(tx pgx.Tx) error {
 		// Simulate HNSW returning fewer than limit+1 rows (e.g. hitting max_scan_tuples)
 		// while exactSQL finds the remaining matches.
-		knnSQL := `SELECT 'a'::text, ''::text, 'png'::text, 10, 10, NULL::int, 1::bigint, now(), -1.0::float8 WHERE false`
-		exactSQL := `SELECT 'id-' || i::text, ''::text, 'png'::text, 10, 10, NULL::int, 1::bigint, now(), (-1.0 + i*0.1)::float8
+		knnSQL := `SELECT 'a'::text, 'gen'::text, ''::text, 'png'::text, 10, 10, NULL::int, 1::bigint, now(), -1.0::float8 WHERE false`
+		exactSQL := `SELECT 'id-' || i::text, 'gen'::text, ''::text, 'png'::text, 10, 10, NULL::int, 1::bigint, now(), (-1.0 + i*0.1)::float8
 FROM generate_series(1, 3) i ORDER BY i`
 		items, err := queryVectorShortlist(ctx, tx, 2, knnSQL, exactSQL, nil, scanSimilarRow)
 		if err != nil {

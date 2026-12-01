@@ -14,6 +14,7 @@ import (
 	"era/booru/internal/config"
 	"era/booru/internal/db"
 	"era/booru/internal/queue"
+	"era/booru/internal/workers/tagworker"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
@@ -21,7 +22,7 @@ import (
 	"github.com/riverqueue/river"
 )
 
-func RegisterAdminRoutes(r *gin.Engine, pool *pgxpool.Pool, client *river.Client[pgx.Tx], limits config.MetadataImportLimits) {
+func RegisterAdminRoutes(r *gin.Engine, pool *pgxpool.Pool, client *river.Client[pgx.Tx], notifier tagworker.Notifier, limits config.MetadataImportLimits) {
 	r.POST("/api/admin/regenerate", func(c *gin.Context) {
 		result, err := client.Insert(c.Request.Context(), queue.RepairMediaArgs{}, nil)
 		if err != nil {
@@ -34,7 +35,7 @@ func RegisterAdminRoutes(r *gin.Engine, pool *pgxpool.Pool, client *river.Client
 	})
 	r.GET("/api/admin/regenerate/:job", repairStatusHandler(client))
 	r.GET("/api/admin/export-tags", exportTagsHandler(pool))
-	r.POST("/api/admin/import-tags", importTagsHandler(pool, limits))
+	r.POST("/api/admin/import-tags", importTagsHandler(pool, notifier, limits))
 }
 
 func repairStatusHandler(client *river.Client[pgx.Tx]) gin.HandlerFunc {
@@ -109,10 +110,13 @@ func exportTagsHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 	}
 }
 
-func importTagsHandler(pool *pgxpool.Pool, limits config.MetadataImportLimits) gin.HandlerFunc {
+func importTagsHandler(pool *pgxpool.Pool, notifier tagworker.Notifier, limits config.MetadataImportLimits) gin.HandlerFunc {
 	limits = limits.WithDefaults()
 	return func(c *gin.Context) {
 		restored, status, err := importMetadata(c, pool, limits)
+		if restored > 0 && notifier != nil {
+			notifier.NotifySync()
+		}
 		if err != nil {
 			log.Printf("import metadata after %d committed records: %v", restored, err)
 			var limitError *http.MaxBytesError
@@ -149,7 +153,7 @@ func importMetadata(c *gin.Context, pool *pgxpool.Pool, limits config.MetadataIm
 	if err := dec.Decode(&header); err != nil {
 		return 0, http.StatusBadRequest, fmt.Errorf("read metadata header: %w", err)
 	}
-	if header.Version < 1 || header.Version > 3 {
+	if header.Version != 3 {
 		return 0, http.StatusBadRequest, errors.New("unsupported metadata version")
 	}
 
@@ -164,7 +168,7 @@ func importMetadata(c *gin.Context, pool *pgxpool.Pool, limits config.MetadataIm
 			return restored, http.StatusBadRequest, fmt.Errorf("read metadata record: %w", err)
 		}
 		if !end {
-			metadata, err := item.metadata(header.Version)
+			metadata, err := item.metadata()
 			if err != nil {
 				return restored, http.StatusBadRequest, err
 			}

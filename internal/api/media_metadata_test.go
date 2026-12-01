@@ -39,7 +39,7 @@ func TestMetadataImportLimitsAndChecksum(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := gin.New()
-			r.POST("/import", importTagsHandler(nil, config.MetadataImportLimits{
+			r.POST("/import", importTagsHandler(nil, nil, config.MetadataImportLimits{
 				Compressed: int64(tc.compressed), Expanded: int64(tc.expanded),
 			}))
 			req := httptest.NewRequest(http.MethodPost, "/import", bytes.NewReader(tc.body))
@@ -55,32 +55,27 @@ func TestMetadataImportLimitsAndChecksum(t *testing.T) {
 
 func TestMetadataRecordValidation(t *testing.T) {
 	for _, test := range []struct {
-		name    string
-		version int
-		item    metadataRecord
-		valid   bool
+		name  string
+		item  metadataRecord
+		valid bool
 	}{
-		{"legacy dates", 2, metadataRecord{ID: "media", Dates: []metadataDate{{"upload", "2021-01-02"}}}, true},
-		{"timestamp", 3, metadataRecord{ID: "media", NegativeTags: []string{}, Dates: []metadataDate{{"upload", "2021-01-02T03:04:05.123456Z"}}}, true},
-		{"missing negatives", 3, metadataRecord{ID: "media"}, false},
-		{"conflicting feedback", 3, metadataRecord{ID: "media", Tags: []string{"cat"}, NegativeTags: []string{" cat "}}, false},
-		{"rejected system tag", 3, metadataRecord{ID: "media", NegativeTags: []string{"tagme"}}, false},
-		{"missing ID", 3, metadataRecord{NegativeTags: []string{}}, false},
-		{"invalid date", 3, metadataRecord{ID: "media", NegativeTags: []string{}, Dates: []metadataDate{{"upload", "bad"}}}, false},
-		{"duplicate dates", 3, metadataRecord{ID: "media", NegativeTags: []string{}, Dates: []metadataDate{{"upload", "2021-01-02T00:00:00Z"}, {"upload", "2021-01-02T00:00:00Z"}}}, false},
+		{"timestamp", metadataRecord{ID: "media", NegativeTags: []string{}, Dates: []metadataDate{{"upload", "2021-01-02T03:04:05.123456Z"}}}, true},
+		{"date only", metadataRecord{ID: "media", NegativeTags: []string{}, Dates: []metadataDate{{"upload", "2021-01-02"}}}, true},
+		{"missing negatives", metadataRecord{ID: "media"}, false},
+		{"conflicting feedback", metadataRecord{ID: "media", Tags: []string{"cat"}, NegativeTags: []string{" cat "}}, false},
+		{"rejected system tag", metadataRecord{ID: "media", NegativeTags: []string{"tagme"}}, false},
+		{"missing ID", metadataRecord{NegativeTags: []string{}}, false},
+		{"invalid date", metadataRecord{ID: "media", NegativeTags: []string{}, Dates: []metadataDate{{"upload", "bad"}}}, false},
+		{"duplicate dates", metadataRecord{ID: "media", NegativeTags: []string{}, Dates: []metadataDate{{"upload", "2021-01-02T00:00:00Z"}, {"upload", "2021-01-02T00:00:00Z"}}}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := test.item.metadata(test.version)
+			_, err := test.item.metadata()
 			if (err == nil) != test.valid {
 				t.Fatalf("valid=%v, err=%v", test.valid, err)
 			}
 		})
 	}
-	legacy, err := (metadataRecord{ID: "media"}).metadata(2)
-	if err != nil || legacy.NegativeTags != nil {
-		t.Fatalf("legacy import must preserve feedback: %+v, %v", legacy, err)
-	}
-	item, err := (metadataRecord{ID: "media", NegativeTags: []string{" cat ", "cat"}, Dates: []metadataDate{{"upload", "2021-01-02T03:04:05.123456Z"}}}).metadata(3)
+	item, err := (metadataRecord{ID: "media", NegativeTags: []string{" cat ", "cat"}, Dates: []metadataDate{{"upload", "2021-01-02T03:04:05.123456Z"}}}).metadata()
 	if err != nil || len(item.NegativeTags) != 1 || item.Dates[0].Value.Nanosecond() != 123456000 || item.Dates[0].Value.Hour() != 3 {
 		t.Fatalf("normalization or precision lost: %+v, %v", item, err)
 	}
