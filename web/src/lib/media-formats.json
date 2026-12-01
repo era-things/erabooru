@@ -1,0 +1,19 @@
+[
+	{ "kind": "image", "extensions": ["jpeg", "jpg"], "types": ["image/jpeg", "image/jpg"] },
+	{ "kind": "image", "extensions": ["png"], "types": ["image/png"] },
+	{ "kind": "image", "extensions": ["gif"], "types": ["image/gif"] },
+	{ "kind": "image", "extensions": ["webp"], "types": ["image/webp"] },
+	{ "kind": "image", "extensions": ["avif"], "types": ["image/avif"] },
+	{
+		"kind": "image",
+		"extensions": ["heif", "heic", "hif"],
+		"types": ["image/heif", "image/heic", "image/heif-sequence", "image/heic-sequence"]
+	},
+	{ "kind": "image", "extensions": ["tiff", "tif"], "types": ["image/tiff"] },
+	{ "kind": "image", "extensions": ["bmp"], "types": ["image/bmp", "image/x-ms-bmp"] },
+	{ "kind": "video", "extensions": ["mp4"], "types": ["video/mp4"] },
+	{ "kind": "video", "extensions": ["webm"], "types": ["video/webm"] },
+	{ "kind": "video", "extensions": ["avi"], "types": ["video/x-msvideo", "video/avi"] },
+	{ "kind": "video", "extensions": ["mkv"], "types": ["video/x-matroska", "video/matroska"] },
+	{ "kind": "video", "extensions": ["mov"], "types": ["video/quicktime"] }
+]

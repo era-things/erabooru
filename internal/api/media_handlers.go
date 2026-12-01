@@ -27,8 +27,9 @@ import (
 )
 
 func RegisterMediaRoutes(r *gin.Engine, pool *pgxpool.Pool, store *storage.Store, queueClient *river.Client[pgx.Tx], limiter *processing.InferenceLimiter) {
-	r.GET("/api/media", listMediaHandler(pool, limiter))
-	r.GET("/api/media/previews", listPreviewsHandler(pool, limiter))
+	textCache := newTextEmbeddingCache(256, func() string { return embed.ActiveProfile().ID }, embed.TextEmbedding)
+	r.GET("/api/media", listCommon(false, pool, limiter, textCache))
+	r.GET("/api/media/previews", listCommon(true, pool, limiter, textCache))
 	r.GET("/api/media/:id", getMediaHandler(pool))
 	r.HEAD("/api/media/:id", headMediaHandler(pool))
 	r.GET("/api/media/:id/similar", similarMediaByIDHandler(pool))
@@ -43,14 +44,14 @@ func RegisterMediaRoutes(r *gin.Engine, pool *pgxpool.Pool, store *storage.Store
 }
 
 func listMediaHandler(pool *pgxpool.Pool, limiter *processing.InferenceLimiter) gin.HandlerFunc {
-	return listCommon(false, pool, limiter)
+	return listCommon(false, pool, limiter, newTextEmbeddingCache(256, func() string { return embed.ActiveProfile().ID }, embed.TextEmbedding))
 }
 
 func listPreviewsHandler(pool *pgxpool.Pool, limiter *processing.InferenceLimiter) gin.HandlerFunc {
-	return listCommon(true, pool, limiter)
+	return listCommon(true, pool, limiter, newTextEmbeddingCache(256, func() string { return embed.ActiveProfile().ID }, embed.TextEmbedding))
 }
 
-func listCommon(previews bool, pool *pgxpool.Pool, limiter *processing.InferenceLimiter) gin.HandlerFunc {
+func listCommon(previews bool, pool *pgxpool.Pool, limiter *processing.InferenceLimiter, textCache *textEmbeddingCache) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		rawQuery := strings.TrimSpace(c.Query("q"))
 		vectorQueryParamRaw, hasVectorQueryParam := c.GetQuery("vector_q")
@@ -137,7 +138,7 @@ func listCommon(previews bool, pool *pgxpool.Pool, limiter *processing.Inference
 				}
 			} else {
 				var embedErr error
-				vec, embedErr = generateTextEmbedding(requestCtx, limiter, vectorQuery)
+				vec, embedErr = textCache.resolve(requestCtx, limiter, vectorQuery)
 				if embedErr != nil {
 					log.Printf("text embedding %q failed: %v", vectorQuery, embedErr)
 					c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": embedErr.Error()})
@@ -165,20 +166,6 @@ func listCommon(previews bool, pool *pgxpool.Pool, limiter *processing.Inference
 		}
 		c.JSON(http.StatusOK, gin.H{"media": mediaResponses(items, previews), "next_cursor": nextCursor})
 	}
-}
-
-func generateTextEmbedding(ctx context.Context, limiter *processing.InferenceLimiter, text string) ([]float32, error) {
-	started := time.Now()
-	release, err := limiter.Acquire(ctx, processing.InteractiveInference)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	waited := time.Since(started)
-	started = time.Now()
-	vector, err := embed.TextEmbedding(text)
-	log.Printf("benchmark stage=text_search wait_ms=%.2f inference_ms=%.2f error=%t", float64(waited)/float64(time.Millisecond), float64(time.Since(started))/float64(time.Millisecond), err != nil)
-	return vector, err
 }
 
 // Existence is independent of processing state and hidden-tag filters, just as

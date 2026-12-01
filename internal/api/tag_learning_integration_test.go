@@ -96,7 +96,7 @@ func TestTagLearningEndpoints(t *testing.T) {
 	}
 	r := gin.New()
 	RegisterTagLearningRoutes(r, pool, client)
-	r.GET("/api/tags/review", tagReviewHandler(pool, func() string { return profile }))
+	r.GET("/api/tags/review", tagReviewHandler(pool, func() []string { return []string{"new-preview-profile", profile} }))
 	request := func(method, path, body string, want int) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))

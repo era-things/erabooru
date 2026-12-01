@@ -7,6 +7,8 @@ import (
 	"path"
 	"strings"
 	"unicode/utf8"
+
+	"era/booru/internal/config"
 )
 
 // readMediaFile validates the shared file part without buffering its contents.
@@ -22,7 +24,13 @@ func readMediaFile(part *multipart.Part) (contentType, originalName string, err 
 	}
 	contentType, _, err = mime.ParseMediaType(part.Header.Get("Content-Type"))
 	if err != nil || (!strings.HasPrefix(contentType, "image/") && !strings.HasPrefix(contentType, "video/")) {
-		return "", "", fmt.Errorf("file part requires an image/* or video/* Content-Type")
+		ext := strings.TrimPrefix(strings.ToLower(path.Ext(originalName)), ".")
+		if (err == nil && contentType != "" && contentType != "application/octet-stream") || (!config.IsImageFormat(ext) && !config.IsVideoFormat(ext)) {
+			return "", "", fmt.Errorf("file part requires an image/* or video/* Content-Type")
+		}
+		if contentType == "" {
+			contentType = "application/octet-stream"
+		}
 	}
 	return contentType, originalName, nil
 }

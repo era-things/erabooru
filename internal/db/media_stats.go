@@ -2,8 +2,6 @@ package db
 
 import (
 	"context"
-	"maps"
-	"slices"
 	"time"
 
 	"era/booru/internal/config"
@@ -21,8 +19,8 @@ type MediaStats struct {
 
 func GetMediaStats(ctx context.Context, pool *pgxpool.Pool) (MediaStats, error) {
 	// Recognize original extensions while metadata is pending or processing failed.
-	imageFormats := append(slices.Collect(maps.Keys(config.SupportedImageFormats)), "avif")
-	videoFormats := slices.Collect(maps.Keys(config.SupportedVideoFormats))
+	imageFormats := config.ImageFormatSlice()
+	videoFormats := config.VideoFormatSlice()
 	var stats MediaStats
 	err := pool.QueryRow(ctx, `
 		WITH classified AS (

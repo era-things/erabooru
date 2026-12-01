@@ -101,3 +101,34 @@ func TestUploadRejectsExtraPartsWithoutLeavingOriginal(t *testing.T) {
 		t.Fatalf("invalid upload left originals: %d %v", count, err)
 	}
 }
+
+func TestUploadAcceptsGenericContentTypeForKnownMediaExtension(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		wantErr     bool
+	}{
+		{"clip.mkv", "application/octet-stream", false},
+		{"photo.avif", "", false},
+		{"IMG_1234.HEIC", "image/heic", false},
+		{"IMG_1234.HEIC", "application/octet-stream", false},
+		{"scan.tif", "application/octet-stream", false},
+		{"image.bmp", "image/bmp", false},
+		{"notes.txt", "application/octet-stream", true},
+		{"clip.mkv", "text/plain", true},
+	} {
+		req := mediaUploadRequest(t, tc.name, tc.contentType, []byte("payload"), false)
+		reader, err := req.MultipartReader()
+		if err != nil {
+			t.Fatal(err)
+		}
+		part, err := reader.NextPart()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = readMediaFile(part)
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("readMediaFile(%q, %q) err=%v, wantErr=%v", tc.name, tc.contentType, err, tc.wantErr)
+		}
+	}
+}

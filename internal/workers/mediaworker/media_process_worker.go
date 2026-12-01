@@ -1,14 +1,18 @@
 package mediaworker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
+	"image/jpeg"
+	"io"
 	"log"
+	"math/bits"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -66,46 +70,156 @@ func (w *ProcessWorker) Work(ctx context.Context, job *river.Job[queue.ProcessAr
 		}
 	}()
 
+	src := w.Store.OriginalPath(job.Args.Key)
+	header, err := readHeader(src, 512)
+	if err != nil {
+		return err
+	}
+	stat, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
 	var item db.Media
-	if strings.HasPrefix(job.Args.ContentType, "video/") {
-		item, err = w.processVideo(ctx, job.Args.Key, job.Args.Generation)
+	if format := processing.ImageFormatFromHeader(header); format != "" {
+		item, err = w.processImage(ctx, job.Args.Key, job.Args.Generation, format)
 	} else {
-		item, err = w.processImage(ctx, job.Args.Key, job.Args.Generation)
+		item, err = w.processVideo(ctx, job.Args.Key, job.Args.Generation, header)
 	}
 	if err != nil {
 		return err
 	}
+	item.Size = stat.Size()
 	item.Generation = job.Args.Generation
 	handedOff, err = w.completeIngestion(ctx, item)
 	return err
 }
 
-func (w *ProcessWorker) processImage(ctx context.Context, key, generation string) (db.Media, error) {
-	rc, err := os.Open(w.Store.OriginalPath(key))
+func readHeader(path string, n int) ([]byte, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return db.Media{}, err
+		return nil, err
 	}
-	meta, err := processing.GetMetadata(rc)
-	_ = rc.Close()
-	if err != nil {
-		if errors.Is(err, image.ErrFormat) {
-			log.Printf("Unsupported image format for %s: %v", key, err)
-			return db.Media{}, river.JobCancel(fmt.Errorf("unsupported image format: %w", err))
-		}
-		return db.Media{}, err
+	defer f.Close()
+	buf := make([]byte, n)
+	read, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, err
 	}
-	if err := w.generatePreview(ctx, key, generation, ""); err != nil {
-		return db.Media{}, err
-	}
-	stat, err := os.Stat(w.Store.OriginalPath(key))
-	if err != nil {
-		return db.Media{}, err
-	}
-	return db.Media{ID: key, Format: meta.Format, Width: meta.Width, Height: meta.Height, Size: stat.Size()}, nil
+	return buf[:read], nil
 }
 
-// Simplified processVideo function
-func (w *ProcessWorker) processVideo(ctx context.Context, key, generation string) (db.Media, error) {
+func (w *ProcessWorker) processImage(ctx context.Context, key, generation, format string) (db.Media, error) {
+	src := w.Store.OriginalPath(key)
+	var item db.Media
+	err := w.generatePreview(ctx, key, generation, func() ([]byte, error) {
+		var preview []byte
+		var err error
+		item, preview, err = prepareImagePreview(ctx, src, format)
+		return preview, err
+	})
+	item.ID = key
+	return item, err
+}
+
+func prepareImagePreview(ctx context.Context, src, format string) (db.Media, []byte, error) {
+	item := db.Media{Format: format}
+	var nativeErr error
+	// The production libvips build has no BMP loader.
+	if format != "bmp" {
+		width, height, preview, err := processing.IngestImageWithVips(src, 512)
+		if err == nil {
+			item.Width, item.Height, item.VipsPreview = width, height, true
+			return item, preview, nil
+		}
+		if !errors.Is(err, processing.ErrVipsUnavailable) {
+			nativeErr = err
+		}
+	}
+	width, height, preview, err := ingestImageWithFFmpeg(ctx, src, format)
+	if err != nil {
+		return db.Media{}, nil, errors.Join(nativeErr, err)
+	}
+	item.Width, item.Height = width, height
+	return item, preview, nil
+}
+
+func detectVideoFormat(formatName string, header []byte) string {
+	parts := strings.Split(strings.ToLower(formatName), ",")
+	switch {
+	case slices.Contains(parts, "matroska") && slices.Contains(parts, "webm"):
+		if webMDocType(header) {
+			return "webm"
+		}
+		return "mkv"
+	case slices.Contains(parts, "webm"):
+		return "webm"
+	case slices.Contains(parts, "matroska"):
+		return "mkv"
+	case slices.Contains(parts, "avi"):
+		return "avi"
+	case slices.Contains(parts, "mp4") || slices.Contains(parts, "mov"):
+		if len(header) >= 12 && bytes.Equal(header[4:8], []byte("ftyp")) && bytes.Equal(header[8:12], []byte("qt  ")) {
+			return "mov"
+		}
+		if slices.Contains(parts, "mp4") {
+			return "mp4"
+		}
+		return "mov"
+	default:
+		for _, p := range parts {
+			if config.IsVideoFormat(p) {
+				return p
+			}
+		}
+		return formatName
+	}
+}
+
+func webMDocType(header []byte) bool {
+	if !bytes.HasPrefix(header, []byte("\x1a\x45\xdf\xa3")) {
+		return false
+	}
+	size, width := ebmlVInt(header[4:])
+	if width == 0 {
+		return false
+	}
+	header = header[4+width:]
+	header = header[:min(size, uint64(len(header)))]
+	for len(header) > 0 {
+		_, idWidth := ebmlVInt(header)
+		if idWidth == 0 {
+			return false
+		}
+		size, width := ebmlVInt(header[idWidth:])
+		body := idWidth + width
+		if width == 0 || size > uint64(len(header)-body) {
+			return false
+		}
+		end := body + int(size)
+		if bytes.Equal(header[:idWidth], []byte{0x42, 0x82}) {
+			return string(header[body:end]) == "webm"
+		}
+		header = header[end:]
+	}
+	return false
+}
+
+func ebmlVInt(data []byte) (uint64, int) {
+	if len(data) == 0 || data[0] == 0 {
+		return 0, 0
+	}
+	width := bits.LeadingZeros8(data[0]) + 1
+	if width > len(data) {
+		return 0, 0
+	}
+	value := uint64(data[0] & (0xff >> width))
+	for _, b := range data[1:width] {
+		value = value<<8 | uint64(b)
+	}
+	return value, width
+}
+
+func (w *ProcessWorker) processVideo(ctx context.Context, key, generation string, header []byte) (db.Media, error) {
 	src := w.Store.OriginalPath(key)
 
 	probeOut, err := exec.CommandContext(ctx, "ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", "-show_format", src).Output()
@@ -147,30 +261,22 @@ func (w *ProcessWorker) processVideo(ctx context.Context, key, generation string
 			duration = int(f + 0.5)
 		}
 	}
-	format := probe.Format.FormatName
-	for f := range config.SupportedVideoFormats {
-		if strings.Contains(format, f) {
-			format = f
-			break
-		}
-	}
+	format := detectVideoFormat(probe.Format.FormatName, header)
 
 	seek := ""
 	if duration > 0 {
 		seek = strconv.FormatFloat(min(float64(duration)/2, 2), 'f', 3, 64)
 	}
-	if err := w.generatePreview(ctx, key, generation, seek); err != nil {
-		return db.Media{}, err
-	}
-	stat, err := os.Stat(src)
-	if err != nil {
+	if err := w.generatePreview(ctx, key, generation, func() ([]byte, error) {
+		return ffmpegPreview(ctx, src, seek)
+	}); err != nil {
 		return db.Media{}, err
 	}
 	var durationValue *int
 	if duration > 0 {
 		durationValue = &duration
 	}
-	return db.Media{ID: key, Format: format, Width: width, Height: height, Duration: durationValue, Size: stat.Size()}, nil
+	return db.Media{ID: key, Format: format, Width: width, Height: height, Duration: durationValue}, nil
 }
 
 func (w *ProcessWorker) completeIngestion(ctx context.Context, item db.Media) (bool, error) {
@@ -207,7 +313,7 @@ func (w *ProcessWorker) completeIngestion(ctx context.Context, item db.Media) (b
 	return false, tx.Commit(ctx)
 }
 
-func (w *ProcessWorker) generatePreview(ctx context.Context, key, generation, seek string) error {
+func (w *ProcessWorker) installPreview(ctx context.Context, key, generation string, preview []byte) error {
 	tx, err := w.DB.Begin(ctx)
 	if err != nil {
 		return err
@@ -223,34 +329,40 @@ func (w *ProcessWorker) generatePreview(ctx context.Context, key, generation, se
 		}
 		return river.JobCancel(fmt.Errorf("stale preview generation for %s", key))
 	}
+	return w.Store.PutPreview(ctx, key, bytes.NewReader(preview))
+}
+
+func (w *ProcessWorker) generatePreview(ctx context.Context, key, generation string, generate func() ([]byte, error)) error {
 	started := time.Now()
 	release, err := w.Decode.Acquire(ctx)
 	if err != nil {
 		return err
 	}
-	defer release()
 	waited := time.Since(started)
 	started = time.Now()
-	defer func() {
-		if timings := processing.Timings(ctx); timings != nil {
-			timings.DecodeWait += waited
-			timings.Preview += time.Since(started)
-		}
+	preview, err := func() ([]byte, error) {
+		defer release()
+		return generate()
 	}()
-	cmd := exec.CommandContext(ctx, "ffmpeg", previewArgs(w.Store.OriginalPath(key), seek)...)
-	stdout, err := cmd.StdoutPipe()
+	if timings := processing.Timings(ctx); timings != nil {
+		timings.DecodeWait += waited
+		timings.Preview += time.Since(started)
+	}
 	if err != nil {
 		return err
 	}
-	if err := cmd.Start(); err != nil {
-		return err
+	return w.installPreview(ctx, key, generation, preview)
+}
+
+func ffmpegPreview(ctx context.Context, src, seek string) ([]byte, error) {
+	preview, err := exec.CommandContext(ctx, "ffmpeg", previewArgs(src, seek)...).Output()
+	if err != nil {
+		return nil, decodeCommandError(ctx, "ffmpeg preview", err)
 	}
-	if err = w.Store.PutPreview(ctx, key, stdout); err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return err
+	if _, err := jpeg.DecodeConfig(bytes.NewReader(preview)); err != nil {
+		return nil, fmt.Errorf("ffmpeg produced an invalid JPEG preview: %w", err)
 	}
-	return cmd.Wait()
+	return preview, nil
 }
 
 func previewArgs(src, seek string) []string {
@@ -261,6 +373,6 @@ func previewArgs(src, seek string) []string {
 	return append(args,
 		"-i", src, "-map", "0:v:0", "-frames:v", "1", "-filter_threads", "1",
 		"-vf", "scale=512:512:force_original_aspect_ratio=decrease",
-		"-q:v", "4", "-threads", processing.FFmpegThreads(), "-f", "image2", "pipe:1",
+		"-c:v", "mjpeg", "-q:v", "4", "-threads", processing.FFmpegThreads(), "-f", "image2", "pipe:1",
 	)
 }

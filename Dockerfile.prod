@@ -20,7 +20,7 @@ ARG LIBVIPS_VERSION
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential ca-certificates pkg-config git meson ninja-build python3 \
     libglib2.0-dev libexpat1-dev zlib1g-dev libjpeg62-turbo-dev libpng-dev \
-    libtiff-dev libwebp-dev libexif-dev liborc-0.4-dev wget \
+    libtiff-dev libwebp-dev libexif-dev liborc-0.4-dev libheif-dev wget \
  && rm -rf /var/lib/apt/lists/*
 RUN set -eux; \
     git clone --depth 1 --branch v${LIBVIPS_VERSION} https://github.com/libvips/libvips.git /tmp/libvips; \
@@ -72,7 +72,7 @@ ENV CGO_LDFLAGS="-L/opt/onnxruntime/lib -lonnxruntime"
 ENV LD_LIBRARY_PATH="/opt/onnxruntime/lib:/opt/libvips/lib:/opt/libvips/lib/x86_64-linux-gnu:/opt/libvips/lib/aarch64-linux-gnu:${LD_LIBRARY_PATH}"
 
 RUN CGO_ENABLED=1 go build -tags="embeddings" -trimpath -ldflags="-s -w" -o /bin/erabooru ./cmd/server \
- && strip /bin/erabooru || true
+ && (strip /bin/erabooru || true)
 RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /bin/healthcheck ./cmd/healthcheck
 RUN find /opt/libvips -type f -name "*.so*" -exec sh -c 'for f; do strip --strip-unneeded "$f" || true; done' sh {} +
 
@@ -88,7 +88,7 @@ RUN if [ "${TARGETARCH:-amd64}" != "amd64" ]; then echo "gpu-cuda12 target requi
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential ca-certificates pkg-config git meson ninja-build python3 \
     curl libglib2.0-dev libexpat1-dev zlib1g-dev libjpeg-turbo8-dev libpng-dev \
-    libtiff-dev libwebp-dev libexif-dev liborc-0.4-dev wget \
+    libtiff-dev libwebp-dev libexif-dev liborc-0.4-dev libheif-dev wget \
  && rm -rf /var/lib/apt/lists/*
 
 RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o /tmp/go.tar.gz \
@@ -144,7 +144,7 @@ ENV CGO_LDFLAGS="-L/opt/onnxruntime/lib -lonnxruntime"
 ENV LD_LIBRARY_PATH="/opt/onnxruntime/lib:/opt/libvips/lib:/opt/libvips/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH}"
 
 RUN CGO_ENABLED=1 go build -tags="embeddings" -trimpath -ldflags="-s -w" -o /bin/erabooru ./cmd/server \
- && strip /bin/erabooru || true
+ && (strip /bin/erabooru || true)
 RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /bin/healthcheck ./cmd/healthcheck
 RUN find /opt/libvips -type f -name "*.so*" -exec sh -c 'for f; do strip --strip-unneeded "$f" || true; done' sh {} +
 
@@ -155,7 +155,7 @@ RUN set -eux; \
     apt-get install -y --no-install-recommends \
         ca-certificates ffmpeg libc6 libgcc-s1 libstdc++6 \
         liborc-0.4-0 libjpeg62-turbo libpng16-16 libtiff6 \
-        libwebp7 libwebpdemux2 libwebpmux3 libexif12 wget; \
+        libwebp7 libwebpdemux2 libwebpmux3 libexif12 libheif1 wget; \
     rm -rf /var/lib/apt/lists/*; \
     useradd --system --uid 65532 --create-home app; \
     mkdir -p /data/media /cache/models; chown -R app /data/media /cache
@@ -176,7 +176,7 @@ RUN set -eux; \
     apt-get install -y --no-install-recommends \
         ca-certificates ffmpeg libgcc-s1 libstdc++6 \
         libjpeg-turbo8 libpng16-16 libtiff5 \
-        libwebp7 libwebpdemux2 libwebpmux3 libexif12 liborc-0.4-0 wget; \
+        libwebp7 libwebpdemux2 libwebpmux3 libexif12 liborc-0.4-0 libheif1 wget; \
     rm -rf /var/lib/apt/lists/*; \
     useradd --system --uid 65532 --create-home app; \
     mkdir -p /data/media /cache/models; chown -R app /data/media /cache

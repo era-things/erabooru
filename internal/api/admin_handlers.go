@@ -54,20 +54,6 @@ func regenerateHandler(pool *pgxpool.Pool, store *storage.Store, riverClient *ri
 				if deleted {
 					return nil
 				}
-				file, err := os.Open(store.OriginalPath(id))
-				if os.IsNotExist(err) {
-					return nil
-				}
-				if err != nil {
-					return err
-				}
-				var header [512]byte
-				n, readErr := file.Read(header[:])
-				_ = file.Close()
-				if readErr != nil && readErr != io.EOF {
-					return readErr
-				}
-				contentType := http.DetectContentType(header[:n])
 				generation, status, lifecycleErr := db.MediaLifecycle(ctx, tx, id)
 				if lifecycleErr == nil && status == "ready" {
 					if !embed.Available() {
@@ -122,6 +108,9 @@ func regenerateHandler(pool *pgxpool.Pool, store *storage.Store, riverClient *ri
 					}
 				}
 				stat, err := os.Stat(store.OriginalPath(id))
+				if os.IsNotExist(err) {
+					return nil
+				}
 				if err != nil {
 					return err
 				}
@@ -132,7 +121,7 @@ func regenerateHandler(pool *pgxpool.Pool, store *storage.Store, riverClient *ri
 				} else if err := db.RequeueIngestionTx(ctx, tx, id, generation); err != nil {
 					return err
 				}
-				if err := queue.EnqueueTx(ctx, riverClient, tx, queue.ProcessArgs{Key: id, Generation: generation, ContentType: contentType}); err != nil {
+				if err := queue.EnqueueTx(ctx, riverClient, tx, queue.ProcessArgs{Key: id, Generation: generation}); err != nil {
 					return fmt.Errorf("enqueue media %s: %w", id, err)
 				}
 				if err := tx.Commit(ctx); err != nil {

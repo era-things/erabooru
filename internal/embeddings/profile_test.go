@@ -22,6 +22,13 @@ func TestProfileIdentifiesWeightsAndPreprocessing(t *testing.T) {
 	if first.ID == "" || first.Dimensions != 768 || first.ImageSize != 224 {
 		t.Fatalf("invalid profile: %+v", first)
 	}
+	legacy := first
+	legacy.ID = ""
+	legacy.ImagePreprocessing = "preview512-center-crop-srgb-black-alpha-rgb-minus1-plus1-v1"
+	legacy = legacy.ForImageSize(legacy.ImageSize)
+	if first.ForImagePreview(false) != legacy || first.ForImagePreview(true) != first || legacy.ID == first.ID {
+		t.Fatal("the embedding profile must identify the preview generator")
+	}
 	if err := loadProfile(dir, 224); err != nil {
 		t.Fatal(err)
 	}

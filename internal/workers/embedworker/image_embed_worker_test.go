@@ -118,13 +118,23 @@ func TestVideoFrameFailureReleasesInference(t *testing.T) {
 }
 
 func TestVideoSamplingCommands(t *testing.T) {
-	timestamp := 30.0
-	args := videoFrameArgs("input.mp4", 120, 12, 224, &timestamp)
-	if slices.Index(args, "-ss") >= slices.Index(args, "-i") {
-		t.Fatal("seek must precede input")
+	t.Setenv("FFMPEG_THREADS", "2")
+	seekArgs := videoSeekArgs("input.mp4", 224, []float64{10, 30})
+	wantPrefix := []string{"-loglevel", "error", "-nostdin", "-filter_complex_threads", "1",
+		"-threads", "2", "-ss", "10.000000", "-i", "input.mp4",
+		"-threads", "2", "-ss", "30.000000", "-i", "input.mp4"}
+	if !slices.Equal(seekArgs[:len(wantPrefix)], wantPrefix) {
+		t.Fatalf("each seek input and the complex filter must cap threads: %v", seekArgs)
 	}
-	if args[slices.Index(args, "-frames:v")+1] != "1" {
-		t.Fatal("seek must extract one frame")
+	if !strings.Contains(strings.Join(seekArgs, " "), "concat=n=2:v=1:a=0") {
+		t.Fatal("multi-seek must concat all sampled frames in one invocation")
+	}
+	if !strings.Contains(strings.Join(seekArgs, " "), "trim=end_frame=1") {
+		t.Fatal("each seek input must decode only a single frame")
+	}
+	seqArgs := videoFrameArgs("input.mp4", 40, 8, 224)
+	if seqArgs[slices.Index(seqArgs, "-frames:v")+1] != "8" {
+		t.Fatal("sequential mode must request sample count frames")
 	}
 	if videoSamplingMode(59) != "sequential" || videoSamplingMode(60) != "seek" {
 		t.Fatal("unexpected strategy")
@@ -142,12 +152,13 @@ func TestExtractVideoFramesWithFFmpeg(t *testing.T) {
 		t.Fatalf("generate clip: %v: %s", err, out)
 	}
 	for _, duration := range []int{4, 60} {
-		frames, err := extractVideoFrames(ctx, src, duration, 5, 16)
+		samples := videoSampleCount(duration)
+		frames, err := extractVideoFrames(ctx, src, duration, samples, 16)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(frames) != 5 {
-			t.Fatalf("duration %d: got %d frames", duration, len(frames))
+		if len(frames) != samples {
+			t.Fatalf("duration %d: got %d/%d frames", duration, len(frames), samples)
 		}
 		for _, frame := range frames {
 			if len(frame) != 3*16*16 || frame[0] < 200 || frame[1] > 30 {

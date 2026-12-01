@@ -25,6 +25,11 @@ type Profile struct {
 
 var activeProfile atomic.Pointer[Profile]
 
+const (
+	ffmpegImagePreprocessing = "preview512-center-crop-srgb-black-alpha-rgb-minus1-plus1-v1"
+	vipsImagePreprocessing   = "vips-preview512-downsize-center-crop-srgb-black-alpha-rgb-minus1-plus1-v2"
+)
+
 func ActiveProfile() Profile {
 	if p := activeProfile.Load(); p != nil {
 		return *p
@@ -33,7 +38,7 @@ func ActiveProfile() Profile {
 }
 
 func loadProfile(dir string, size int) error {
-	p := Profile{Dimensions: 768, ImageSize: size, ImagePreprocessing: "preview512-center-crop-srgb-black-alpha-rgb-minus1-plus1-v1", VideoAggregation: "uniform-samples-5-8-12-16-letterbox-black-mean-l2-v1"}
+	p := Profile{Dimensions: 768, ImageSize: size, ImagePreprocessing: vipsImagePreprocessing, VideoAggregation: "uniform-samples-5-8-12-16-letterbox-black-mean-l2-v1"}
 	for _, file := range []struct {
 		name        string
 		destination *string
@@ -60,8 +65,17 @@ func loadProfile(dir string, size int) error {
 	return nil
 }
 
-// ForImageSize fingerprints the preprocessing actually used for one inference,
-// including the fallback size discovered from an ONNX shape error.
+// ForImagePreview preserves provenance when an image uses an FFmpeg preview.
+func (p Profile) ForImagePreview(vips bool) Profile {
+	if vips || p.VisionSHA256 == "" || p.ImagePreprocessing == ffmpegImagePreprocessing {
+		return p
+	}
+	p.ImagePreprocessing = ffmpegImagePreprocessing
+	p.ID = ""
+	return p.ForImageSize(p.ImageSize)
+}
+
+// ForImageSize fingerprints the model and its resolved image input size.
 func (p Profile) ForImageSize(size int) Profile {
 	if p.VisionSHA256 == "" || (p.ImageSize == size && p.ID != "") {
 		return p

@@ -208,4 +208,8 @@ JOIN media_embedding e ON e.space_id=s.space_id AND e.profile=s.profile
 WHERE t.name='v6-tag' AND e.media_id='valid-id'`).Scan(&statsMatch, &refitPending); err != nil || !statsMatch || !refitPending {
 		t.Fatalf("v8 upgrade lost statistics or pending work: statsMatch=%v pending=%v err=%v", statsMatch, refitPending, err)
 	}
+	var vipsPreview bool
+	if err := cohortUpgrade.QueryRow(ctx, `SELECT vips_preview FROM media WHERE id='valid-id'`).Scan(&vipsPreview); err != nil || vipsPreview {
+		t.Fatalf("existing previews should retain their FFmpeg provenance: vips=%v err=%v", vipsPreview, err)
+	}
 }

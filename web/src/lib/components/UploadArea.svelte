@@ -3,6 +3,7 @@
 	import MediaGrid from '$lib/components/MediaGrid.svelte';
 	import type { MediaPreviewItem } from '$lib/types/media';
 	import { uploadMedia } from '$lib/api';
+	import formats from '$lib/media-formats.json';
 
 	interface UploadedItem {
 		id: string;
@@ -13,16 +14,16 @@
 		objectUrl?: string;
 	}
 
-	const supportedTypes: string[] = [
-		'image/png',
-		'image/jpeg',
-		'image/jpg',
-		'image/gif',
-		'video/mp4',
-		'video/webm',
-		'video/x-msvideo',
-		'video/x-matroska'
-	];
+	const supportedTypes = formats.flatMap((format) => format.types);
+	const supportedExtensions = new Set(formats.flatMap((format) => format.extensions));
+
+	function isSupportedFile(file: File): boolean {
+		if (supportedTypes.includes(file.type)) return true;
+		if (file.type && file.type !== 'application/octet-stream') return false;
+		const dot = file.name.lastIndexOf('.');
+		const ext = dot < 0 ? '' : file.name.slice(dot + 1).toLowerCase();
+		return supportedExtensions.has(ext);
+	}
 
 	let fileInput: HTMLInputElement | null = $state(null);
 	let uploaded = $state<UploadedItem[]>([]);
@@ -79,7 +80,7 @@
 		async function uploadNext() {
 			while (pendingFiles.length && !destroyed) {
 				const file = pendingFiles.shift()!;
-				if (!supportedTypes.includes(file.type)) {
+				if (!isSupportedFile(file)) {
 					failures.push(`${file.name}: unsupported file type`);
 					continue;
 				}
@@ -410,7 +411,7 @@
 	<p class="mt-2 text-sm text-gray-500">drag or paste</p>
 	<input
 		type="file"
-		accept={supportedTypes.join(', ')}
+		accept={[...supportedTypes, ...Array.from(supportedExtensions, (ext) => `.${ext}`)].join(', ')}
 		class="hidden"
 		bind:this={fileInput}
 		multiple

@@ -45,7 +45,7 @@ func (s *Store) PutOriginal(ctx context.Context, id string, src io.Reader) error
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	return s.writeAtomic(ctx, s.incoming, s.OriginalPath(id), src)
+	return s.writeAtomic(ctx, s.incoming, s.OriginalPath(id), src, true)
 }
 
 // StagedOriginal keeps incoming bytes private until the database publication
@@ -109,13 +109,10 @@ func (s *Store) PutHashedOriginal(ctx context.Context, src io.Reader) (string, b
 }
 
 func (s *Store) PutPreview(ctx context.Context, id string, src io.Reader) error {
-	if err := os.Remove(s.PreviewPath(id)); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return s.writeAtomic(ctx, s.incoming, s.PreviewPath(id), src)
+	return s.writeAtomic(ctx, s.incoming, s.PreviewPath(id), src, false)
 }
 
-func (s *Store) writeAtomic(ctx context.Context, tempDir, target string, src io.Reader) (retErr error) {
+func (s *Store) writeAtomic(ctx context.Context, tempDir, target string, src io.Reader, syncFile bool) (retErr error) {
 	tmp, err := os.CreateTemp(tempDir, ".incoming-*")
 	if err != nil {
 		return err
@@ -131,8 +128,10 @@ func (s *Store) writeAtomic(ctx context.Context, tempDir, target string, src io.
 	if _, err := io.Copy(tmp, &contextReader{ctx: ctx, reader: src}); err != nil {
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
-		return err
+	if syncFile {
+		if err := tmp.Sync(); err != nil {
+			return err
+		}
 	}
 	if err := tmp.Close(); err != nil {
 		return err

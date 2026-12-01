@@ -31,7 +31,7 @@ var (
 )
 
 func init() {
-	inputSpatialSize.Store(224)
+	inputSpatialSize.Store(defaultVisionInputSize)
 }
 
 func Available() bool { return true }
@@ -58,10 +58,6 @@ func Load(dir string) error {
 		if len(outputs) == 0 {
 			loadErr = fmt.Errorf("vision model exposes no outputs")
 			return
-		}
-
-		if size := resolveSpatialSize(inputs); size > 0 {
-			setInputSpatialSize(size)
 		}
 
 		availableNames := make([]string, 0, len(outputs))
@@ -101,6 +97,18 @@ func Load(dir string) error {
 		if loadErr != nil {
 			return
 		}
+
+		size := resolveSpatialSize(inputs)
+		if size == 0 {
+			size, loadErr = resolveDynamicVisionSize(func(size int) error {
+				_, err := runVisionModelBatch(make([]float32, 3*size*size), size, 1)
+				return err
+			})
+			if loadErr != nil {
+				return
+			}
+		}
+		inputSpatialSize.Store(int64(size))
 
 		tk, err := pretrained.FromFile(filepath.Join(dir, "tokenizer.json"))
 		if err != nil {
@@ -226,16 +234,6 @@ func Session() *ort.DynamicAdvancedSession { return dynSess }
 func OutputName() string { return outputName }
 
 func InputSpatialSize() int { return int(inputSpatialSize.Load()) }
-
-func setInputSpatialSize(size int) {
-	if size > 0 {
-		inputSpatialSize.Store(int64(size))
-		if p := activeProfile.Load(); p != nil && p.ImageSize != size {
-			next := p.ForImageSize(size)
-			activeProfile.Store(&next)
-		}
-	}
-}
 
 func resolveSpatialSize(inputs []ort.InputOutputInfo) int {
 	var fallback int

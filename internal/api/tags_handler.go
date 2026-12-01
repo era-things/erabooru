@@ -22,10 +22,13 @@ type tagSummary struct {
 func RegisterTagRoutes(r *gin.Engine, pool *pgxpool.Pool) {
 	r.GET("/api/tags", listTagsHandler(pool))
 	r.GET("/api/tags/suggest", suggestTagsHandler(pool))
-	r.GET("/api/tags/review", tagReviewHandler(pool, func() string { return embed.ActiveProfile().ID }))
+	r.GET("/api/tags/review", tagReviewHandler(pool, func() []string {
+		p := embed.ActiveProfile()
+		return []string{p.ID, p.ForImagePreview(false).ID}
+	}))
 }
 
-func tagReviewHandler(pool *pgxpool.Pool, activeProfile func() string) gin.HandlerFunc {
+func tagReviewHandler(pool *pgxpool.Pool, profiles func() []string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		tag := strings.TrimSpace(c.Query("tag"))
 		if tag == "" || tag == "tagme" {
@@ -39,8 +42,12 @@ func tagReviewHandler(pool *pgxpool.Pool, activeProfile func() string) gin.Handl
 			return
 		}
 		defer tx.Rollback(ctx)
-		profile := activeProfile()
 		cursor := c.Query("cursor")
+		profile, err := search.TagReviewProfile(ctx, tx, tag, cursor, profiles())
+		if err != nil {
+			tagLearningError(c, err)
+			return
+		}
 		var filter string
 		if err := tx.QueryRow(ctx, `SELECT f.value FROM app_settings s
  JOIN hidden_tag_filter f ON f.id=s.active_hidden_filter_id

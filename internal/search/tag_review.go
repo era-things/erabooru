@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"era/booru/internal/db"
@@ -12,13 +13,47 @@ import (
 	pgvector "github.com/pgvector/pgvector-go"
 )
 
+type tagReviewCursor struct {
+	vectorCursor
+	Profile string `json:"profile,omitempty"`
+}
+
+// TagReviewProfile selects the profile with the most positive examples for a
+// tag and keeps later pages on the same profile.
+func TagReviewProfile(ctx context.Context, tx pgx.Tx, tag, cursor string, profiles []string) (string, error) {
+	position, err := decodeCursor[tagReviewCursor](cursor)
+	if err != nil {
+		return "", err
+	}
+	if position.Profile != "" {
+		if !slices.Contains(profiles, position.Profile) {
+			return "", fmt.Errorf("%w: embedding profile changed", ErrInvalidCursor)
+		}
+		return position.Profile, nil
+	}
+	if len(profiles) == 0 {
+		return "", nil
+	}
+	if len(profiles) == 1 || profiles[0] == profiles[1] {
+		return profiles[0], nil
+	}
+	var selected string
+	err = tx.QueryRow(ctx, `SELECT s.profile FROM tag_statistics s JOIN tag t ON t.id = s.tag_id
+WHERE t.name = $1 AND s.space_id = 'vision' AND s.positive_count > 0 AND s.profile = ANY($2)
+ORDER BY s.positive_count DESC, (s.profile = $3) DESC LIMIT 1`, tag, profiles, profiles[0]).Scan(&selected)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return profiles[0], nil
+	}
+	return selected, err
+}
+
 // TagReviewMedia uses the same classifier and centroid fallback as tag recommendations.
 // Representatives use the positive centroid alone, so they show typical tagged items.
 func TagReviewMedia(ctx context.Context, pool any, tag, profile, filter string, representatives bool, limit int, cursor string) ([]db.Media, string, error) {
 	if limit <= 0 {
 		return []db.Media{}, "", nil
 	}
-	position, err := decodeCursor[vectorCursor](cursor)
+	position, err := decodeCursor[tagReviewCursor](cursor)
 	if err != nil {
 		return nil, "", err
 	}
@@ -81,7 +116,10 @@ ORDER BY distance, m.id LIMIT %s`, join, conditionSQL, limitPlaceholder)
 		if err != nil {
 			return fmt.Errorf("tag review: %w", err)
 		}
-		items, nextCursor, err = collectMediaPage(rows, limit, scanTagReviewRow)
+		items, nextCursor, err = collectMediaPage(rows, limit, func(row pgx.Row, m *db.Media) (tagReviewCursor, error) {
+			position, err := scanTagReviewRow(row, m)
+			return tagReviewCursor{vectorCursor: position, Profile: profile}, err
+		})
 		if err != nil {
 			return fmt.Errorf("tag review: %w", err)
 		}

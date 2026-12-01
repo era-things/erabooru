@@ -35,7 +35,7 @@ func TestCleanSchemaLifecycle(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("insert queued media: created=%v err=%v", created, err)
 	}
-	if err := CompleteIngestionTx(ctx, tx, Media{ID: mediaID, Generation: "generation", Format: "png", Width: 10, Height: 20, Size: 123}); err != nil {
+	if err := CompleteIngestionTx(ctx, tx, Media{ID: mediaID, Generation: "generation", Format: "png", Width: 10, Height: 20, Size: 123, VipsPreview: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := QueueEmbeddingTx(ctx, tx, mediaID, "generation", DefaultEmbeddingSpace); err != nil {
@@ -63,8 +63,8 @@ func TestCleanSchemaLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if item.OriginalName != "2026-11-09T13-04-05Z.png" {
-		t.Fatalf("original filename lost: %q", item.OriginalName)
+	if item.OriginalName != "2026-11-09T13-04-05Z.png" || !item.VipsPreview {
+		t.Fatalf("original filename or preview provenance lost: %+v", item)
 	}
 	if len(item.Tags) != 2 || len(item.Embeddings) != 1 || item.Embeddings[0].Status != "ready" {
 		t.Fatalf("unexpected media: %+v", item)

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"era/booru/internal/config"
 )
 
 type clause struct {
@@ -76,9 +78,9 @@ func sqlForClause(c clause, arg int) (string, any, bool) {
 		}
 		switch strings.ToLower(c.value) {
 		case "image":
-			return "m.format = ANY(" + placeholder + ")", []string{"jpg", "jpeg", "png", "gif", "webp"}, true
+			return "m.format = ANY(" + placeholder + ")", config.ImageFormatSlice(), true
 		case "video":
-			return "m.format = ANY(" + placeholder + ")", []string{"mp4", "webm", "avi", "mkv"}, true
+			return "m.format = ANY(" + placeholder + ")", config.VideoFormatSlice(), true
 		}
 	case "width", "height", "duration":
 		value, err := strconv.Atoi(c.value)

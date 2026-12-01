@@ -36,6 +36,11 @@ func TestStoreLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := store.PutPreview(cancelled, "media", bytes.NewBufferString("cancelled")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled replacement returned %v", err)
+	}
 	preview, err := os.ReadFile(store.PreviewPath("media"))
 	if err != nil {
 		t.Fatal(err)

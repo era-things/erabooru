@@ -31,6 +31,7 @@ type Media struct {
 	Width        int
 	Height       int
 	Duration     *int
+	VipsPreview  bool
 	Size         int64
 	UploadedAt   time.Time
 	Tags         []Tag
@@ -59,7 +60,7 @@ type Embedding struct {
 const (
 	DefaultEmbeddingSpace = "vision"
 	EmbeddingDimensions   = 768
-	currentSchemaVersion  = 9
+	currentSchemaVersion  = 10
 )
 
 var iterativeScanCache sync.Map // map[string]bool keyed by host:port/database
@@ -283,6 +284,7 @@ CREATE TABLE IF NOT EXISTS media (
     width integer CHECK (width > 0),
     height integer CHECK (height > 0),
     duration integer CHECK (duration >= 0),
+    vips_preview boolean NOT NULL DEFAULT false,
     size bigint NOT NULL CHECK (size >= 0),
     uploaded_at timestamptz NOT NULL DEFAULT now(),
     original_name text NOT NULL DEFAULT ''
@@ -290,6 +292,7 @@ CREATE TABLE IF NOT EXISTS media (
 
 -- Existing media has no recoverable filename. Preserve its content and leave the name empty.
 ALTER TABLE media ADD COLUMN IF NOT EXISTS original_name text NOT NULL DEFAULT '';
+ALTER TABLE media ADD COLUMN IF NOT EXISTS vips_preview boolean NOT NULL DEFAULT false;
 
 -- Upgrade existing installations without resetting their media.
 ALTER TABLE media DROP CONSTRAINT IF EXISTS media_status_check;
@@ -456,8 +459,8 @@ WHERE id = $1 AND generation = $2 AND status IN ('queued', 'processing', 'retryi
 
 func CompleteIngestionTx(ctx context.Context, tx pgx.Tx, item Media) error {
 	result, err := tx.Exec(ctx, `UPDATE media SET status = 'ready', error = NULL,
-format = $3, width = $4, height = $5, duration = $6, size = $7
-WHERE id = $1 AND generation = $2 AND status IN ('queued', 'processing', 'retrying')`, item.ID, item.Generation, item.Format, item.Width, item.Height, item.Duration, item.Size)
+format = $3, width = $4, height = $5, duration = $6, size = $7, vips_preview = $8
+WHERE id = $1 AND generation = $2 AND status IN ('queued', 'processing', 'retrying')`, item.ID, item.Generation, item.Format, item.Width, item.Height, item.Duration, item.Size, item.VipsPreview)
 	if err != nil {
 		return err
 	}
@@ -608,9 +611,9 @@ func GetMediaDetail(ctx context.Context, pool *pgxpool.Pool, id string) (Media, 
 
 func getMedia(ctx context.Context, pool *pgxpool.Pool, id string, readyOnly bool) (Media, error) {
 	var item Media
-	err := pool.QueryRow(ctx, `SELECT id, original_name, generation, status, error, COALESCE(format, ''), COALESCE(width, 0), COALESCE(height, 0), duration, size, uploaded_at
+	err := pool.QueryRow(ctx, `SELECT id, original_name, generation, status, error, COALESCE(format, ''), COALESCE(width, 0), COALESCE(height, 0), duration, size, uploaded_at, vips_preview
 FROM media WHERE id = $1 AND (NOT $2 OR status = 'ready')`, id, readyOnly).
-		Scan(&item.ID, &item.OriginalName, &item.Generation, &item.Status, &item.Error, &item.Format, &item.Width, &item.Height, &item.Duration, &item.Size, &item.UploadedAt)
+		Scan(&item.ID, &item.OriginalName, &item.Generation, &item.Status, &item.Error, &item.Format, &item.Width, &item.Height, &item.Duration, &item.Size, &item.UploadedAt, &item.VipsPreview)
 	if err != nil {
 		return Media{}, err
 	}
