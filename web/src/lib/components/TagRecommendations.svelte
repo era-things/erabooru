@@ -1,15 +1,19 @@
 <script lang="ts">
 	import { fetchTagRecommendations } from '$lib/api';
 	import type { TagRecommendationsResponse, TagFeedbackAction } from '$lib/api';
-	import type { MediaDetail } from '$lib/types/media';
 	import { createRequest } from '$lib/utils/request.svelte';
+	import { watch } from 'runed';
 
 	let {
-		media,
+		mediaId,
+		visionReady,
+		refreshRevision,
 		disabled = false,
 		onfeedback
 	}: {
-		media: MediaDetail;
+		mediaId: string;
+		visionReady: boolean;
+		refreshRevision: number;
 		disabled?: boolean;
 		onfeedback: (tag: string, action: TagFeedbackAction) => Promise<void>;
 	} = $props();
@@ -23,34 +27,24 @@
 	);
 	let negativeOpen = $state(false);
 	let lowEvidenceOpen = $state(false);
-	let currentMediaID = '';
 
-	$effect(() => {
-		const id = media.id;
-		if (currentMediaID !== id) {
-			currentMediaID = id;
-			negativeOpen = false;
-			lowEvidenceOpen = false;
-		}
-		// Refresh after edits or embedding completion, including on the same media.
-		void media;
-		load();
+	watch([() => visionReady, () => refreshRevision], () => {
+		void load();
 	});
 
 	function load() {
 		feedbackError = '';
-		return request.run((signal) => fetchTagRecommendations(media.id, signal));
+		return request.run((signal) => fetchTagRecommendations(mediaId, signal));
 	}
 
 	async function feedback(tag: string, action: TagFeedbackAction) {
 		if (disabled || pending) return;
-		const id = media.id;
 		pending = true;
 		feedbackError = '';
 		try {
 			await onfeedback(tag, action);
 		} catch {
-			if (media.id === id) feedbackError = 'Could not save tag feedback. Please try again.';
+			feedbackError = 'Could not save tag feedback. Please try again.';
 		} finally {
 			pending = false;
 		}

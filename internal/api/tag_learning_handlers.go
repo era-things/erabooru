@@ -20,6 +20,7 @@ import (
 func RegisterTagLearningRoutes(r *gin.Engine, pool *pgxpool.Pool, client *river.Client[pgx.Tx]) {
 	r.GET("/api/media/:id/tag-recommendations", tagRecommendationsHandler(pool))
 	r.POST("/api/media/:id/tag-feedback", tagFeedbackHandler(pool))
+	r.POST("/api/tags/feedback", tagFeedbackBatchHandler(pool))
 	r.GET("/api/settings/tag-statistics", tagStatisticsStatusHandler(pool))
 	r.POST("/api/settings/tag-statistics/rebuild", func(c *gin.Context) {
 		profile := c.Query("legacy_profile")
@@ -34,6 +35,30 @@ func RegisterTagLearningRoutes(r *gin.Engine, pool *pgxpool.Pool, client *river.
 		}
 		c.Status(http.StatusAccepted)
 	})
+}
+
+func tagFeedbackBatchHandler(pool *pgxpool.Pool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var body struct {
+			IDs    []string `json:"ids"`
+			Tag    string   `json:"tag"`
+			Action string   `json:"action"`
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 32<<10)
+		if !bindJSONOrAbort(c, &body) {
+			return
+		}
+		if !validMediaIDs(body.IDs) {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Provide between 1 and 100 valid media IDs."})
+			return
+		}
+		results, err := db.SetTagFeedbackBatch(c.Request.Context(), pool, body.IDs, strings.TrimSpace(body.Tag), body.Action)
+		if err != nil {
+			tagLearningError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"results": results})
+	}
 }
 
 func tagRecommendationsHandler(pool *pgxpool.Pool) gin.HandlerFunc {

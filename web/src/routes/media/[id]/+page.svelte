@@ -10,6 +10,7 @@
 	import { isFormatVideo } from '$lib/utils/media_utils';
 	import TagAssistInput from '$lib/components/TagAssistInput.svelte';
 	import TagRecommendations from '$lib/components/TagRecommendations.svelte';
+	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import { sendTagFeedback, type TagFeedbackAction } from '$lib/api';
 
 	let media = $state<MediaDetail | null>(null);
@@ -22,10 +23,16 @@
 	let mutation = $state<'idle' | 'saving' | 'deleting' | 'feedback'>('idle');
 	let routeGeneration = 0;
 	let mutationRevision = 0;
+	let recommendationRevision = $state(0);
+	const visionReady = $derived(
+		media?.embeddings.some((entry) => entry.space === 'vision' && entry.status === 'ready') ?? false
+	);
 	onDestroy(() => {
 		routeGeneration++;
 	});
 	let mediaLoadError = $state('');
+	let mutationError = $state('');
+	let confirmation: ConfirmDialog;
 	let vectorSearchQuery = $state<string | null>(null);
 	const hasVectorSearch = $derived(
 		typeof vectorSearchQuery === 'string' && vectorSearchQuery.length > 0
@@ -52,6 +59,7 @@
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		media = null;
 		mediaLoadError = '';
+		mutationError = '';
 		vectorSearchQuery = null;
 		edit = false;
 
@@ -98,11 +106,28 @@
 		return generation === routeGeneration && page.params.id === id;
 	}
 
-	async function remove() {
+	async function refreshAfterTagChange(id: string, generation: number) {
+		if (!isCurrent(id, generation)) return;
+		try {
+			const detail = await fetchMediaDetail(id);
+			if (!isCurrent(id, generation)) return;
+			edit = false;
+			applyMediaDetail(detail);
+		} finally {
+			if (isCurrent(id, generation)) recommendationRevision++;
+		}
+	}
+
+	function confirmRemoval() {
 		if (!media || mutation !== 'idle') return;
-		if (!confirm('Delete this media?')) return;
 		const id = media.id;
 		const generation = routeGeneration;
+		void confirmation.show('Delete this media?', 'Delete', () => void remove(id, generation));
+	}
+
+	async function remove(id: string, generation: number) {
+		if (!isCurrent(id, generation) || mutation !== 'idle') return;
+		mutationError = '';
 		mutation = 'deleting';
 		mutationRevision++;
 		try {
@@ -111,7 +136,7 @@
 		} catch (err) {
 			if (isCurrent(id, generation)) {
 				console.error('delete failed', err);
-				alert('Delete failed');
+				mutationError = 'Could not delete the media. Please try again.';
 			}
 		} finally {
 			if (isCurrent(id, generation)) mutation = 'idle';
@@ -123,19 +148,20 @@
 		const id = media.id;
 		const generation = routeGeneration;
 		const tags = tagsInput.split(/\s+/).filter((t) => t.length > 0);
+		mutationError = '';
 		mutation = 'saving';
 		mutationRevision++;
+		let saved = false;
 		try {
 			await updateMediaTags(id, tags);
-			if (!isCurrent(id, generation)) return;
-			const detail = await fetchMediaDetail(id);
-			if (!isCurrent(id, generation)) return;
-			edit = false;
-			applyMediaDetail(detail);
+			saved = true;
+			await refreshAfterTagChange(id, generation);
 		} catch (err) {
 			if (isCurrent(id, generation)) {
 				console.error('failed to save tags', err);
-				alert('Failed to save');
+				mutationError = saved
+					? 'Tags were saved. Reload the page to see the updated tags.'
+					: 'Could not save the tags. Please try again.';
 			}
 		} finally {
 			if (isCurrent(id, generation)) {
@@ -153,9 +179,7 @@
 		mutationRevision++;
 		try {
 			await sendTagFeedback(id, tag, action);
-			if (!isCurrent(id, generation)) return;
-			const detail = await fetchMediaDetail(id);
-			if (isCurrent(id, generation)) applyMediaDetail(detail);
+			await refreshAfterTagChange(id, generation);
 		} finally {
 			if (isCurrent(id, generation)) mutation = 'idle';
 		}
@@ -173,6 +197,8 @@
 <div class="media-navigation" bind:clientHeight={navigationHeight}>
 	<TabNav active="media" />
 </div>
+<ConfirmDialog bind:this={confirmation} />
+{#if mutationError}<p role="alert" class="px-4 pt-3 text-sm text-red-600">{mutationError}</p>{/if}
 
 {#if mediaLoadError}
 	<p role="alert" class="p-4 text-sm text-red-600">{mediaLoadError}</p>
@@ -192,7 +218,7 @@
 	<button
 		class="m-4 rounded bg-red-500 px-4 py-2 text-white"
 		disabled={mutation !== 'idle'}
-		onclick={remove}
+		onclick={confirmRemoval}
 	>
 		{mutation === 'deleting' ? 'Deleting...' : 'Delete media'}
 	</button>
@@ -247,11 +273,15 @@
 						</div>
 					{/if}
 				</div>
-				<TagRecommendations
-					{media}
-					disabled={edit || mutation !== 'idle'}
-					onfeedback={feedbackTag}
-				/>
+				{#key media.id}
+					<TagRecommendations
+						mediaId={media.id}
+						{visionReady}
+						refreshRevision={recommendationRevision}
+						disabled={edit || mutation !== 'idle'}
+						onfeedback={feedbackTag}
+					/>
+				{/key}
 				<div class="text-sm">
 					{#if media.original_name}
 						<p class="break-all">Original name: {media.original_name}</p>
@@ -271,7 +301,7 @@
 					title={mutation === 'deleting' ? 'Deleting media...' : 'Delete media'}
 					aria-busy={mutation === 'deleting'}
 					disabled={mutation !== 'idle'}
-					onclick={remove}
+					onclick={confirmRemoval}
 				>
 					<svg
 						xmlns="http://www.w3.org/2000/svg"

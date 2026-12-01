@@ -8,6 +8,22 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+const mediaBatchLimit = 100
+
+func validMediaIDs(ids []string) bool {
+	if len(ids) == 0 || len(ids) > mediaBatchLimit {
+		return false
+	}
+	for i, id := range ids {
+		id = strings.ToLower(id)
+		if !storage.ValidMediaID(id) {
+			return false
+		}
+		ids[i] = id
+	}
+	return true
+}
+
 // idParam extracts the :id parameter and validates it or aborts the request with a 400 Bad Request status.
 func idParam(c *gin.Context) (string, bool) {
 	id := strings.ToLower(c.Param("id"))

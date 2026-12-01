@@ -27,6 +27,6 @@
 		{/if}
 	</div>
 	<div
-		class="absolute inset-0 rounded-md bg-black opacity-0 opacity-3 transition-opacity duration-200 group-hover:opacity-12"
+		class="absolute inset-0 rounded-md bg-black opacity-3 transition-opacity duration-200 group-hover:opacity-12"
 	></div>
 </a>

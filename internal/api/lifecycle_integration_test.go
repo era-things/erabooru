@@ -161,6 +161,15 @@ func TestLifecycleRetryDeletionAndReupload(t *testing.T) {
 	if err := json.Unmarshal(detail.Body.Bytes(), &state); err != nil || (state.Status != "queued" || state.OriginalName != "2026-11-09T13-04-05Z.png") {
 		t.Fatalf("pending response: %s %v", detail.Body, err)
 	}
+	ingestion := request(http.MethodGet, "/api/media/ingestion?id="+strings.ToUpper(id)+"&id=00000000000000000000000000000000", nil)
+	var progress struct {
+		Media []mediaIngestionResponse `json:"media"`
+	}
+	if err := json.Unmarshal(ingestion.Body.Bytes(), &progress); err != nil || ingestion.Code != http.StatusOK ||
+		ingestion.Header().Get("Cache-Control") != "no-store" || len(progress.Media) != 1 ||
+		progress.Media[0].ID != id || progress.Media[0].Status != "queued" || progress.Media[0].URL != "" {
+		t.Fatalf("pending upload progress: %d %s %v", ingestion.Code, ingestion.Body, err)
+	}
 	// Probe failure is retryable whether ffprobe is missing or rejects these bytes.
 	job := &river.Job[queue.ProcessArgs]{JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: 3}, Args: queue.ProcessArgs{Key: id, Generation: generation, ContentType: "video/mp4"}}
 	if err := process.Work(ctx, job); err == nil {

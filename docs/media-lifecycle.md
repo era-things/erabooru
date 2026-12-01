@@ -53,8 +53,13 @@ enabled embedding model are ready, and 503 while they are unavailable.
 
 ## Verification
 
-`go test ./...` runs unit tests. Set `TEST_DATABASE_DSN` to an isolated PostgreSQL
-database with pgvector to enable API and database lifecycle regressions. These
+`go test ./...` runs unit tests. `make integration-test` starts a disposable
+pgvector PostgreSQL container with Docker, runs the Go suite, and stops the
+container. The suite needs FFmpeg and ffprobe on `PATH`. On systems with
+PowerShell 7, use `make integration-test POWERSHELL=pwsh`.
+To use an existing test server, set `TEST_DATABASE_DSN` to an isolated PostgreSQL
+database with pgvector and run `go test -count=1 -p 1 ./...`. The export/import
+test needs permission to create two temporary databases on that server. These
 cover retry exhaustion, pending detail responses, terminal-state guards, failed
 cleanup, repair, re-upload, and stale cleanup jobs. The media import regression
 also needs ffmpeg. Frontend polling tests run with `npm run test` in `web`.

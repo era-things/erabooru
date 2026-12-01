@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"slices"
 
 	"era/booru/internal/tagmodel"
 
@@ -317,69 +318,82 @@ SELECT count(*) FROM consumed`, DefaultEmbeddingSpace, tagmodel.MinimumPositives
 // SetTagFeedback accepts one tag without overwriting concurrent edits to others.
 // Removing a positive tag does not imply negative feedback.
 func SetTagFeedback(ctx context.Context, pool *pgxpool.Pool, mediaID, name, action string) error {
-	if name == "" || name == "tagme" || (action != "accept" && action != "reject" && action != "clear") {
-		return ErrInvalidTagFeedback
-	}
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	if err := LockMediaTx(ctx, tx, mediaID); err != nil {
-		return err
-	}
-	exists, err := MediaExists(ctx, tx, mediaID)
-	if err != nil {
-		return err
-	}
-	if !exists {
+	results, err := SetTagFeedbackBatch(ctx, pool, []string{mediaID}, name, action)
+	if err == nil && !results[0].Found {
 		return pgx.ErrNoRows
 	}
-	var tagID int64
-	var positive, negative bool
-	if err := tx.QueryRow(ctx, `SELECT t.id,
- EXISTS (SELECT FROM media_tag WHERE media_id=$2 AND tag_id=t.id),
- EXISTS (SELECT FROM media_negative_tag WHERE media_id=$2 AND tag_id=t.id)
-FROM tag t WHERE t.name=$1`, name, mediaID).Scan(&tagID, &positive, &negative); err != nil {
-		return err
+	return err
+}
+
+type TagFeedbackResult struct {
+	ID         string `json:"id"`
+	Found      bool   `json:"found"`
+	TagAdded   bool   `json:"tag_added"`
+	TagRemoved bool   `json:"tag_removed"`
+}
+
+// SetTagFeedbackBatch applies one action to all existing IDs in one transaction.
+// Missing media are reported individually. An unexpected error rolls back the batch.
+func SetTagFeedbackBatch(ctx context.Context, pool *pgxpool.Pool, mediaIDs []string, name, action string) ([]TagFeedbackResult, error) {
+	if name == "" || name == "tagme" || (action != "accept" && action != "reject" && action != "clear") {
+		return nil, ErrInvalidTagFeedback
 	}
-	if negative && action != "reject" {
-		if _, err := tx.Exec(ctx, `DELETE FROM media_negative_tag WHERE media_id=$1 AND tag_id=$2`, mediaID, tagID); err != nil {
-			return err
-		}
-	}
-	var changed bool
-	switch action {
-	case "accept":
-		changed = !positive
-		if changed {
-			_, err = tx.Exec(ctx, `INSERT INTO media_tag VALUES ($1,$2) ON CONFLICT DO NOTHING`, mediaID, tagID)
-		}
-	case "reject":
-		changed = positive || !negative
-		if positive {
-			if _, err := tx.Exec(ctx, `DELETE FROM media_tag WHERE media_id=$1 AND tag_id=$2`, mediaID, tagID); err != nil {
-				return err
-			}
-		}
-		if !negative {
-			_, err = tx.Exec(ctx, `INSERT INTO media_negative_tag VALUES ($1,$2) ON CONFLICT DO NOTHING`, mediaID, tagID)
-		}
-	case "clear":
-		changed = negative && !positive
-	}
+	ids := slices.Clone(mediaIDs)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	tx, err := pool.Begin(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if changed {
-		if _, err := tx.Exec(ctx, insertDirtyTagStatistics+`
-SELECT $2::bigint, e.space_id, e.profile FROM media_embedding e
-WHERE e.media_id=$1 AND e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0
-ORDER BY e.space_id, e.profile`+updateDirtyTagStatistics, mediaID, tagID); err != nil {
-			return err
-		}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if err := LockMediaBatchTx(ctx, tx, ids); err != nil {
+		return nil, err
 	}
-	return tx.Commit(ctx)
+	var tagID int64
+	if err := tx.QueryRow(ctx, `SELECT id FROM tag WHERE name=$1`, name).Scan(&tagID); err != nil {
+		return nil, err
+	}
+	// Each action writes to a given link table at most once. RETURNING supplies
+	// the actual changes for both the client and the statistics queue.
+	rows, err := tx.Query(ctx, `WITH targets AS (
+ SELECT id FROM media WHERE id=ANY($1)
+), accepted AS (
+ INSERT INTO media_tag (media_id,tag_id) SELECT id,$2 FROM targets WHERE $3='accept'
+ ON CONFLICT DO NOTHING RETURNING media_id
+), untagged AS (
+ DELETE FROM media_tag WHERE $3='reject' AND tag_id=$2 AND media_id IN (SELECT id FROM targets)
+ RETURNING media_id
+), rejected AS (
+ INSERT INTO media_negative_tag (media_id,tag_id) SELECT id,$2 FROM targets WHERE $3='reject'
+ ON CONFLICT DO NOTHING RETURNING media_id
+), cleared AS (
+ DELETE FROM media_negative_tag WHERE $3<>'reject' AND tag_id=$2 AND media_id IN (SELECT id FROM targets)
+ RETURNING media_id
+), changed AS (
+ SELECT media_id FROM accepted UNION SELECT media_id FROM untagged
+ UNION SELECT media_id FROM rejected UNION SELECT media_id FROM cleared
+), dirty AS (`+insertDirtyTagStatistics+`
+ SELECT DISTINCT $2::bigint, e.space_id, e.profile FROM changed JOIN media_embedding e USING (media_id)
+ WHERE e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0
+ ORDER BY e.space_id, e.profile`+updateDirtyTagStatistics+`
+)
+SELECT requested.id, t.id IS NOT NULL, a.media_id IS NOT NULL, u.media_id IS NOT NULL
+FROM unnest($1::text[]) WITH ORDINALITY AS requested(id, position)
+LEFT JOIN targets t ON t.id=requested.id
+LEFT JOIN accepted a ON a.media_id=requested.id
+LEFT JOIN untagged u ON u.media_id=requested.id
+ORDER BY requested.position`, ids, tagID, action)
+	if err != nil {
+		return nil, err
+	}
+	results, err := pgx.CollectRows(rows, pgx.RowToStructByPos[TagFeedbackResult])
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 type RecommendedTag struct {
@@ -416,19 +430,11 @@ func RecommendTags(ctx context.Context, pool *pgxpool.Pool, mediaID string) (Tag
 	if err != nil {
 		return out, err
 	}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			rows.Close()
-			return out, err
-		}
-		out.Negative = append(out.Negative, name)
-	}
-	err = rows.Err()
-	rows.Close()
+	negative, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
 		return out, err
 	}
+	out.Negative = negative
 	var profile string
 	var targetVec pgvector.Vector
 	err = tx.QueryRow(ctx, `SELECT profile, l2_normalize(value::vector(768))

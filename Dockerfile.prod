@@ -49,19 +49,24 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 
+# Microsoft's NuGet package includes the native CPU library for both Linux architectures.
+# The Go binding opens onnxruntime.so at startup.
 RUN set -eux; \
     case "${TARGETARCH}" in \
-        amd64) onnx_pkg="onnxruntime-linux-x64-${ONNXRUNTIME_VERSION}.tgz" ;; \
-        arm64) onnx_pkg="onnxruntime-linux-aarch64-${ONNXRUNTIME_VERSION}.tgz" ;; \
+        amd64) onnx_arch=x64 ;; \
+        arm64) onnx_arch=arm64 ;; \
         *) echo "Unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    wget -q "https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/${onnx_pkg}"; \
-    tar -xzf "${onnx_pkg}"; \
-    onnx_dir="${onnx_pkg%.tgz}"; \
-    mkdir -p /opt/onnxruntime; \
-    cp -r "${onnx_dir}/"* /opt/onnxruntime/; \
-    ln -sf /opt/onnxruntime/lib/libonnxruntime.so.${ONNXRUNTIME_VERSION} /opt/onnxruntime/lib/onnxruntime.so; \
-    rm -rf "${onnx_dir}"*
+    onnx_pkg=microsoft.ml.onnxruntime; \
+    wget -nv -O /tmp/onnxruntime.nupkg "https://api.nuget.org/v3-flatcontainer/${onnx_pkg}/${ONNXRUNTIME_VERSION}/${onnx_pkg}.${ONNXRUNTIME_VERSION}.nupkg"; \
+    python3 -m zipfile -e /tmp/onnxruntime.nupkg /tmp/onnxruntime; \
+    mkdir -p /opt/onnxruntime/lib; \
+    cp /tmp/onnxruntime/runtimes/linux-${onnx_arch}/native/libonnxruntime*.so /opt/onnxruntime/lib/; \
+    cp -r /tmp/onnxruntime/build/native/include /opt/onnxruntime/; \
+    cp /tmp/onnxruntime/LICENSE /tmp/onnxruntime/ThirdPartyNotices.txt /opt/onnxruntime/; \
+    ln -s libonnxruntime.so /opt/onnxruntime/lib/libonnxruntime.so.1; \
+    ln -s libonnxruntime.so /opt/onnxruntime/lib/onnxruntime.so; \
+    rm -rf /tmp/onnxruntime /tmp/onnxruntime.nupkg
 
 COPY . .
 RUN rm -rf internal/assets/build

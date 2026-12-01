@@ -12,7 +12,7 @@ From a user perspective, Erabooru works like a personal "booru" site. You upload
 - **pgvector** extension for vector data
 - Local filesystem storage for originals and previews
 - **River** queue system – durable media processing and image embedding jobs run in the server
-- **Testcontainers** for integration tests
+- **Disposable pgvector PostgreSQL** for integration tests
 
 ### Frontend stack
 - **SvelteKit 5** with rune syntax

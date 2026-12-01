@@ -3,9 +3,30 @@ package queue
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"log"
+	"time"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 )
+
+// RecordMediaFailure is deferred after a worker starts the current generation.
+// It converts a panic before persisting the error River will receive.
+func RecordMediaFailure(ctx context.Context, job *rivertype.JobRow, result *error, record func(context.Context, string, error) error) {
+	if recovered := recover(); recovered != nil {
+		*result = fmt.Errorf("media processing panic: %v", recovered)
+	}
+	if *result == nil {
+		return
+	}
+	failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := record(failureCtx, FailureStatus(job, *result), *result); err != nil {
+		log.Printf("record job failure: %v", err)
+	}
+}
 
 // HasActiveJobTx avoids requeueing application state while a finishing River
 // attempt still owns its uniqueness slot. It also lets repair recover rows

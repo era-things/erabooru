@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"image/jpeg"
 	"io"
-	"log"
 	"math/bits"
 	"os"
 	"os/exec"
@@ -53,22 +52,9 @@ func (w *ProcessWorker) Work(ctx context.Context, job *river.Job[queue.ProcessAr
 	if !started {
 		return river.JobCancel(fmt.Errorf("stale ingestion generation for %s", job.Args.Key))
 	}
-	defer func() {
-		if retErr != nil {
-			failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			if err := db.RecordIngestionError(failureCtx, w.DB, job.Args.Key, job.Args.Generation, queue.FailureStatus(job.JobRow, retErr), retErr); err != nil {
-				log.Printf("record job failure: %v", err)
-			}
-		}
-	}()
-
-	// Keep application status aligned with River even when processing panics.
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			retErr = fmt.Errorf("media processing panic: %v", recovered)
-		}
-	}()
+	defer queue.RecordMediaFailure(ctx, job.JobRow, &retErr, func(ctx context.Context, status string, err error) error {
+		return db.RecordIngestionError(ctx, w.DB, job.Args.Key, job.Args.Generation, status, err)
+	})
 
 	src := w.Store.OriginalPath(job.Args.Key)
 	header, err := readHeader(src, 512)

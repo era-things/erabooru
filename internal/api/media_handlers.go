@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +29,7 @@ func RegisterMediaRoutes(r *gin.Engine, pool *pgxpool.Pool, store *storage.Store
 	textCache := newTextEmbeddingCache(256, func() string { return embed.ActiveProfile().ID }, embed.TextEmbedding)
 	r.GET("/api/media", listCommon(false, pool, limiter, textCache))
 	r.GET("/api/media/previews", listCommon(true, pool, limiter, textCache))
+	r.GET("/api/media/ingestion", mediaIngestionHandler(pool))
 	r.GET("/api/media/:id", getMediaHandler(pool))
 	r.HEAD("/api/media/:id", headMediaHandler(pool))
 	r.GET("/api/media/:id/similar", similarMediaByIDHandler(pool))
@@ -53,24 +55,25 @@ func listPreviewsHandler(pool *pgxpool.Pool, limiter *processing.InferenceLimite
 	return listCommon(true, pool, limiter, newTextEmbeddingCache(256, func() string { return embed.ActiveProfile().ID }, embed.TextEmbedding))
 }
 
+func mediaSearchQueries(params url.Values) (tags, vector string, random bool) {
+	tags = strings.TrimSpace(params.Get("q"))
+	if params.Get("sort") == "random" {
+		return tags, "", true
+	}
+	vector = strings.TrimSpace(params.Get("vector_q"))
+	if params.Get("vector") == "1" && vector == "" {
+		vector = tags
+		if !params.Has("vector_q") {
+			tags = ""
+		}
+	}
+	return tags, vector, false
+}
+
 func listCommon(previews bool, pool *pgxpool.Pool, limiter *processing.InferenceLimiter, textCache *textEmbeddingCache) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		rawQuery := strings.TrimSpace(c.Query("q"))
-		vectorQueryParamRaw, hasVectorQueryParam := c.GetQuery("vector_q")
-		vectorQueryParam := strings.TrimSpace(vectorQueryParamRaw)
-		vectorFlag := c.Query("vector") == "1"
-		randomSort := c.Query("sort") == "random"
-		tagQuery := rawQuery
-		vectorQuery := vectorQueryParam
-		if !randomSort && vectorFlag && vectorQuery == "" {
-			vectorQuery = rawQuery
-			if !hasVectorQueryParam {
-				tagQuery = ""
-			}
-		}
-		vectorSearch := vectorFlag || vectorQuery != ""
-		vectorQuery = strings.TrimSpace(vectorQuery)
-		tagQuery = strings.TrimSpace(tagQuery)
+		params := c.Request.URL.Query()
+		tagQuery, vectorQuery, randomSort := mediaSearchQueries(params)
 		if filterExpr, err := db.ActiveHiddenTagFilterValue(c.Request.Context(), pool); err != nil {
 			log.Printf("load hidden tag filter: %v", err)
 			c.AbortWithStatus(http.StatusInternalServerError)
@@ -82,14 +85,14 @@ func listCommon(previews bool, pool *pgxpool.Pool, limiter *processing.Inference
 				tagQuery = filterExpr
 			}
 		}
-		pageSize, err := strconv.Atoi(c.DefaultQuery("page_size", "60"))
+		pageSize, err := strconv.Atoi(params.Get("page_size"))
 		if err != nil || pageSize < 1 {
 			pageSize = 60
 		}
 		if pageSize > 60 {
 			pageSize = 60
 		}
-		cursor := strings.TrimSpace(c.Query("cursor"))
+		cursor := strings.TrimSpace(params.Get("cursor"))
 
 		var (
 			items      []db.Media
@@ -97,7 +100,7 @@ func listCommon(previews bool, pool *pgxpool.Pool, limiter *processing.Inference
 		)
 
 		if randomSort {
-			items, nextCursor, err = search.RandomMedia(c.Request.Context(), pool, tagQuery, c.Query("seed"), pageSize, cursor)
+			items, nextCursor, err = search.RandomMedia(c.Request.Context(), pool, tagQuery, params.Get("seed"), pageSize, cursor)
 			if err != nil {
 				if errors.Is(err, search.ErrInvalidCursor) {
 					c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -107,7 +110,7 @@ func listCommon(previews bool, pool *pgxpool.Pool, limiter *processing.Inference
 				}
 				return
 			}
-		} else if vectorSearch && vectorQuery != "" {
+		} else if vectorQuery != "" {
 			requestCtx := c.Request.Context()
 			vectorName := "vision"
 			excludeID := ""

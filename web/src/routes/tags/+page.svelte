@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import TabNav from '$lib/components/TabNav.svelte';
-	import { fetchTags, fetchTagReview, sendTagFeedback } from '$lib/api';
+	import { fetchTags, fetchTagReview, MEDIA_BATCH_SIZE, sendTagFeedbackBatch } from '$lib/api';
 	import type { TagFeedbackAction } from '$lib/api';
 	import type { TagCount, MediaItem } from '$lib/types/media';
 	import type { TagReviewResponse } from '$lib/api';
@@ -42,6 +42,7 @@
 				feedbackError
 			}),
 		(saved) => {
+			if (saving) return false;
 			const tag = page.url.searchParams.get('tag') ?? '';
 			if (saved.active !== (disabledTags.has(tag) ? '' : tag)) return false;
 			request.cancel();
@@ -108,37 +109,50 @@
 		selected = selected.includes(id) ? selected.filter((value) => value !== id) : [...selected, id];
 	}
 
-	async function apply(action: TagFeedbackAction) {
+	async function apply(action: Exclude<TagFeedbackAction, 'clear'>) {
 		if (saving || loading || !selected.length) return;
 		saving = true;
 		feedbackError = '';
 		request.clearError();
 		notice = '';
 		const ids = [...selected];
+		const tagName = active;
 		const succeeded = new Set<string>();
-		// Bound concurrent requests while retaining failed selections for retry.
-		for (let i = 0; i < ids.length; i += 5) {
-			await Promise.all(
-				ids.slice(i, i + 5).map(async (id) => {
-					try {
-						await sendTagFeedback(id, active, action);
-						succeeded.add(id);
-					} catch {
-						/* Keep this item selected for retry. */
+		const missing = new Set<string>();
+		let countChange = 0;
+		try {
+			for (let i = 0; i < ids.length; i += MEDIA_BATCH_SIZE) {
+				const results = await sendTagFeedbackBatch(
+					ids.slice(i, i + MEDIA_BATCH_SIZE),
+					tagName,
+					action
+				);
+				for (const result of results) {
+					if (result.found) {
+						succeeded.add(result.id);
+						countChange += Number(result.tag_added) - Number(result.tag_removed);
+					} else {
+						missing.add(result.id);
 					}
-				})
-			);
+				}
+			}
+		} catch {
+			// Selections without a confirmed outcome remain available for retry.
+		} finally {
+			media = media.filter((item) => !succeeded.has(item.id) && !missing.has(item.id));
+			selected = selected.filter((id) => !succeeded.has(id) && !missing.has(id));
+			if (countChange) {
+				tags = tags.map((tag) =>
+					tag.name === tagName ? { ...tag, count: Math.max(0, tag.count + countChange) } : tag
+				);
+			}
+			const saved = `${succeeded.size} ${succeeded.size === 1 ? 'file' : 'files'} ${action === 'accept' ? 'tagged' : 'rejected'}.`;
+			notice = missing.size ? `${saved} ${missing.size} no longer available.` : saved;
+			if (selected.length)
+				feedbackError =
+					'Some changes could not be saved. Those files are still selected; try again.';
+			saving = false;
 		}
-		media = media.filter((item) => !succeeded.has(item.id));
-		selected = selected.filter((id) => !succeeded.has(id));
-		if (action === 'accept')
-			tags = tags.map((tag) =>
-				tag.name === active ? { ...tag, count: tag.count + succeeded.size } : tag
-			);
-		notice = `${succeeded.size} ${succeeded.size === 1 ? 'file' : 'files'} ${action === 'accept' ? 'tagged' : 'rejected'}.`;
-		if (selected.length)
-			feedbackError = 'Some changes could not be saved. Those files are still selected; try again.';
-		saving = false;
 	}
 </script>
 

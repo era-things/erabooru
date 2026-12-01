@@ -52,22 +52,9 @@ func (w *ImageEmbedWorker) Work(ctx context.Context, job *river.Job[queue.EmbedA
 	if !started {
 		return river.JobCancel(fmt.Errorf("stale embedding generation for %s", job.Args.Key))
 	}
-	defer func() {
-		if retErr != nil {
-			failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			if err := db.RecordEmbeddingError(failureCtx, w.DB, job.Args.Key, job.Args.Generation, job.Args.Space, queue.FailureStatus(job.JobRow, retErr), retErr); err != nil {
-				log.Printf("record job failure: %v", err)
-			}
-		}
-	}()
-
-	// Keep application status aligned with River even when processing panics.
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			retErr = fmt.Errorf("media processing panic: %v", recovered)
-		}
-	}()
+	defer queue.RecordMediaFailure(ctx, job.JobRow, &retErr, func(ctx context.Context, status string, err error) error {
+		return db.RecordEmbeddingError(ctx, w.DB, job.Args.Key, job.Args.Generation, job.Args.Space, status, err)
+	})
 
 	media, err := db.GetMediaEmbedTarget(ctx, w.DB, job.Args.Key)
 	if errors.Is(err, pgx.ErrNoRows) {

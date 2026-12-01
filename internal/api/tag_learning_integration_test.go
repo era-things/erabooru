@@ -96,6 +96,7 @@ func TestTagLearningEndpoints(t *testing.T) {
 	}
 	r := gin.New()
 	RegisterTagLearningRoutes(r, pool, client)
+	r.GET("/api/media/ingestion", mediaIngestionHandler(pool))
 	r.GET("/api/tags/review", tagReviewHandler(pool, func() []string { return []string{"new-preview-profile", profile} }))
 	request := func(method, path, body string, want int) *httptest.ResponseRecorder {
 		t.Helper()
@@ -109,6 +110,14 @@ func TestTagLearningEndpoints(t *testing.T) {
 		return res
 	}
 	path := "/api/media/" + ids[1]
+	progress := request(http.MethodGet, "/api/media/ingestion?id="+ids[1], "", http.StatusOK)
+	var state struct {
+		Media []mediaIngestionResponse `json:"media"`
+	}
+	if err := json.Unmarshal(progress.Body.Bytes(), &state); err != nil || len(state.Media) != 1 ||
+		state.Media[0].Status != "ready" || state.Media[0].Width != 10 || state.Media[0].URL != "/files/previews/"+ids[1] {
+		t.Fatalf("ready upload progress: %s %v", progress.Body.String(), err)
+	}
 	request(http.MethodGet, "/api/tags/review?tag="+tag+"&cursor=invalid!", "", http.StatusBadRequest)
 	recommendations := func() db.TagRecommendations {
 		t.Helper()
@@ -270,6 +279,50 @@ JOIN tag t ON t.id=s.tag_id WHERE t.name=$1 AND s.profile=$2`, tag, profile).Sca
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("periodic sync did not apply feedback: positive=%d negative=%d", positive, negative)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	missing, err := db.NewMediaGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"ids":[%q,%q,%q,%q],"tag":%q,"action":"accept"}`, strings.ToUpper(ids[0]), ids[0], ids[1], missing, tag)
+	for i := range 2 {
+		res := request(http.MethodPost, "/api/tags/feedback", body, http.StatusOK)
+		var batch struct {
+			Results []db.TagFeedbackResult `json:"results"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &batch); err != nil {
+			t.Fatal(err)
+		}
+		results := make(map[string]db.TagFeedbackResult)
+		for _, result := range batch.Results {
+			results[result.ID] = result
+		}
+		if len(batch.Results) != 3 || results[ids[0]] != (db.TagFeedbackResult{ID: ids[0], Found: true, TagAdded: i == 0}) ||
+			results[ids[1]] != (db.TagFeedbackResult{ID: ids[1], Found: true}) || results[missing] != (db.TagFeedbackResult{ID: missing}) {
+			t.Fatalf("unexpected batch feedback result: %s", res.Body.String())
+		}
+	}
+	request(http.MethodPost, "/api/tags/feedback", `{"ids":["invalid"],"tag":"test","action":"accept"}`, http.StatusBadRequest)
+	res := request(http.MethodGet, "/api/media/"+ids[0]+"/tag-recommendations", "", http.StatusOK)
+	var accepted db.TagRecommendations
+	if err := json.Unmarshal(res.Body.Bytes(), &accepted); err != nil || len(accepted.Negative) != 0 {
+		t.Fatalf("accept did not clear rejection: %s, %v", res.Body.String(), err)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		var positive, negative int64
+		if err := pool.QueryRow(ctx, `SELECT positive_count, negative_count FROM tag_statistics s
+JOIN tag t ON t.id=s.tag_id WHERE t.name=$1 AND s.profile=$2`, tag, profile).Scan(&positive, &negative); err != nil {
+			t.Fatal(err)
+		}
+		if positive == 2 && negative == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("periodic sync did not apply batch feedback: positive=%d negative=%d", positive, negative)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

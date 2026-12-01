@@ -14,21 +14,23 @@
 	import type { HiddenTagFilter } from '$lib/api';
 	import { onMount } from 'svelte';
 	import TagAssistInput from '$lib/components/TagAssistInput.svelte';
+	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 
 	let fileInput: HTMLInputElement;
+	let confirmation: ConfirmDialog;
 	let filters = $state<HiddenTagFilter[]>([]);
 	let activeFilterId = $state<number | null>(null);
 	let filtersLoading = $state(false);
+	let filtersError = $state('');
 	let newFilterValue = $state('');
+	let importing = $state(false);
+	let importResult = $state<{ text: string; error: boolean }>();
 	let repairing = $state(false);
 	let repairStatus = $state('');
 	const repairRequests = new AbortController();
 
 	async function regenerate() {
 		if (repairing) return;
-		if (!confirm('Scan the collection and retry incomplete processing?')) {
-			return;
-		}
 		repairing = true;
 		try {
 			const { signal } = repairRequests;
@@ -64,25 +66,33 @@
 	async function importTags(event: Event) {
 		const input = event.target as HTMLInputElement;
 		const file = input.files && input.files[0];
-		if (!file) return;
+		if (!file || importing) return;
+		importing = true;
+		importResult = undefined;
 		try {
 			const count = await importMediaTags(file);
-			alert(`Import complete. Restored ${count} metadata ${count === 1 ? 'record' : 'records'}.`);
+			importResult = {
+				text: `Import complete. Restored ${count} metadata ${count === 1 ? 'record' : 'records'}.`,
+				error: false
+			};
 		} catch (err) {
-			alert(`Failed to import: ${err}`);
+			importResult = { text: `Could not import metadata. ${err}`, error: true };
+		} finally {
+			input.value = '';
+			importing = false;
 		}
-		input.value = '';
 	}
 
 	async function loadHiddenFilters() {
 		filtersLoading = true;
+		filtersError = '';
 		try {
 			const data = await fetchHiddenTagFilters();
 			filters = data.filters;
 			activeFilterId = data.active?.id ?? null;
 		} catch (err) {
 			console.error(err);
-			alert(`Failed to load hidden tag filters: ${err}`);
+			filtersError = 'Could not load hidden tag filters. Try refreshing the list.';
 		} finally {
 			filtersLoading = false;
 		}
@@ -93,20 +103,22 @@
 	}
 
 	async function addHiddenFilter() {
+		if (filtersLoading) return;
 		const trimmed = newFilterValue.trim();
 		if (!trimmed) {
-			alert('Hidden tag filter cannot be empty.');
+			filtersError = 'Enter a hidden tag filter.';
 			return;
 		}
 		try {
 			filtersLoading = true;
+			filtersError = '';
 			await createHiddenTagFilter(trimmed);
 			newFilterValue = '';
-		} catch (err) {
-			console.error(err);
-			alert(`Failed to create hidden tag filter: ${err}`);
-		} finally {
 			await loadHiddenFilters();
+		} catch (err) {
+			filtersError = `Could not create the hidden tag filter. ${err}`;
+		} finally {
+			filtersLoading = false;
 		}
 	}
 
@@ -116,32 +128,27 @@
 		}
 		try {
 			filtersLoading = true;
+			filtersError = '';
 			await selectHiddenTagFilter(filter.id);
 			activeFilterId = filter.id;
 		} catch (err) {
-			console.error(err);
-			alert(`Failed to select hidden tag filter: ${err}`);
-			await loadHiddenFilters();
+			filtersError = `Could not select the hidden tag filter. ${err}`;
 		} finally {
 			filtersLoading = false;
 		}
 	}
 
 	async function removeHiddenFilter(filter: HiddenTagFilter) {
-		if (filter.is_default) {
-			return;
-		}
-		if (!confirm(`Remove hidden tag filter "${labelFor(filter)}"?`)) {
-			return;
-		}
+		if (filtersLoading || filter.is_default) return;
 		try {
 			filtersLoading = true;
+			filtersError = '';
 			await deleteHiddenTagFilter(filter.id);
-		} catch (err) {
-			console.error(err);
-			alert(`Failed to delete hidden tag filter: ${err}`);
-		} finally {
 			await loadHiddenFilters();
+		} catch (err) {
+			filtersError = `Could not remove the hidden tag filter. ${err}`;
+		} finally {
+			filtersLoading = false;
 		}
 	}
 
@@ -152,19 +159,38 @@
 </script>
 
 <TabNav active="settings" />
+<ConfirmDialog bind:this={confirmation} />
 <div class="space-y-6 p-4">
 	<div class="flex flex-wrap gap-2">
-		<button class="rounded border px-3 py-1" onclick={regenerate} disabled={repairing}>
+		<button
+			class="rounded border px-3 py-1"
+			onclick={() =>
+				confirmation.show(
+					'Scan the collection and retry incomplete processing?',
+					'Repair',
+					regenerate
+				)}
+			disabled={repairing}
+		>
 			Repair media processing
 		</button>
 		<a class="rounded border px-3 py-1" href={metadataExportURL} download>Export metadata</a>
-		<button class="rounded border px-3 py-1" onclick={() => fileInput.click()}>
-			Import metadata
+		<button class="rounded border px-3 py-1" onclick={() => fileInput.click()} disabled={importing}>
+			{importing ? 'Importing…' : 'Import metadata'}
 		</button>
 		<input type="file" bind:this={fileInput} accept=".gz" class="hidden" onchange={importTags} />
 	</div>
 	{#if repairStatus}
 		<p class="text-sm" role="status">{repairStatus}</p>
+	{/if}
+	{#if importResult}
+		<p
+			role={importResult.error ? 'alert' : 'status'}
+			class="text-sm"
+			class:text-red-600={importResult.error}
+		>
+			{importResult.text}
+		</p>
 	{/if}
 	<p class="text-sm text-gray-500">
 		Export assigned and rejected tags, dates, and original filenames. Media files are not included.
@@ -198,6 +224,7 @@
 				Add filter
 			</button>
 		</div>
+		{#if filtersError}<p class="text-sm text-red-600" role="alert">{filtersError}</p>{/if}
 		<div class="space-y-2">
 			{#if filtersLoading && filters.length === 0}
 				<p class="text-sm text-gray-600">Loading filters…</p>
@@ -222,7 +249,12 @@
 						</button>
 						<button
 							class="rounded border px-2 py-1 text-sm"
-							onclick={() => removeHiddenFilter(filter)}
+							onclick={() =>
+								confirmation.show(
+									`Remove hidden tag filter "${labelFor(filter)}"?`,
+									'Remove',
+									() => void removeHiddenFilter(filter)
+								)}
 							disabled={filtersLoading || filter.is_default}
 						>
 							Remove

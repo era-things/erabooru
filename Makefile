@@ -69,7 +69,7 @@ test:
 # ──────────────────────────────────────────
 .PHONY: integration-test
 integration-test:
-	RUN_INTEGRATION_TESTS=1 $(GO) test ./internal/integration -v
+	$(POWERSHELL) -NoProfile -NonInteractive -File scripts/test-integration.ps1 -Go "$(GO)"
 
 # ──────────────────────────────────────────
 # CLEAN

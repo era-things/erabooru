@@ -1,7 +1,8 @@
-import type { MediaItem, MediaDetail, TagCount } from './types/media';
+import type { MediaItem, MediaDetail, ProcessingStatus, TagCount } from './types/media';
 import { buildSearchParams } from './utils/searchParams';
 
 const apiBase = '/api';
+export const MEDIA_BATCH_SIZE = 100;
 
 export interface MediaPreviewsResponse {
 	media: MediaItem[];
@@ -77,6 +78,13 @@ export interface TagRecommendationsResponse {
 
 export type TagFeedbackAction = 'accept' | 'reject' | 'clear';
 
+interface TagFeedbackResult {
+	id: string;
+	found: boolean;
+	tag_added: boolean;
+	tag_removed: boolean;
+}
+
 export async function fetchTagRecommendations(
 	id: string,
 	signal?: AbortSignal
@@ -95,6 +103,19 @@ export async function sendTagFeedback(
 		body: JSON.stringify({ tag, action })
 	});
 	if (!res.ok) throw new ApiError(res.status, `Could not save tag feedback (HTTP ${res.status})`);
+}
+
+export async function sendTagFeedbackBatch(
+	ids: string[],
+	tag: string,
+	action: TagFeedbackAction
+): Promise<TagFeedbackResult[]> {
+	const res = await fetch(`${apiBase}/tags/feedback`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ ids, tag, action })
+	});
+	return (await handleJson<{ results: TagFeedbackResult[] }>(res)).results;
 }
 
 export interface TagStatisticsStatus {
@@ -120,6 +141,20 @@ export async function uploadMedia(file: File): Promise<{ id: string; existed: bo
 	body.append('file', file, file.name);
 	const res = await fetch(`${apiBase}/media`, { method: 'POST', body });
 	return handleJson(res);
+}
+
+interface MediaIngestion extends MediaItem {
+	status: ProcessingStatus;
+}
+
+export async function fetchMediaIngestion(
+	ids: string[],
+	signal: AbortSignal
+): Promise<MediaIngestion[]> {
+	const params = new URLSearchParams();
+	for (const id of ids) params.append('id', id);
+	const res = await fetch(`${apiBase}/media/ingestion?${params}`, { signal });
+	return (await handleJson<{ media: MediaIngestion[] }>(res)).media;
 }
 
 export interface RepairScan {
@@ -186,9 +221,12 @@ export async function fetchTagReview(
 	return handleJson(await fetch(`${apiBase}/tags/review?${params}`, { signal }));
 }
 
-export async function fetchTagSuggestions(prefix: string): Promise<TagCount[]> {
+export async function fetchTagSuggestions(
+	prefix: string,
+	signal?: AbortSignal
+): Promise<TagCount[]> {
 	const params = new URLSearchParams({ q: prefix });
-	const res = await fetch(`${apiBase}/tags/suggest?${params.toString()}`);
+	const res = await fetch(`${apiBase}/tags/suggest?${params.toString()}`, { signal });
 	const data = await handleJson<{ tags: TagCount[] }>(res);
 	return data.tags;
 }
