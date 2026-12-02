@@ -19,11 +19,13 @@ Run `curl -fsSL https://raw.githubusercontent.com/era-things/erabooru/main/deplo
 Run `make prepare` after cloning to install frontend and Go dependencies.
 
 ## DEV launch
-Run `make dev` 
+Run `make dev` to build the backend and start the Vite development server with hot reload.
+
 * It will create .env file out of .env.example if there is none, you can redact it if needed
-* It will run Air for Go hot realoading and Vite dev server for web hot reloading
 * It will launch an additional helper container to inspect PostgreSQL
 * The UI and live reload will be available at `http://localhost` through Caddy. Vite stays inside Docker, so other projects can use host port 5173.
+
+Use `make dev-watch` to also rebuild and restart the Go backend when its source or build inputs change.
 
 Development dependencies are installed into a Docker volume and refreshed only when
 `package-lock.json` changes. Caddy remains the development proxy so request paths match production.

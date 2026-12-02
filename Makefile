@@ -1,9 +1,10 @@
 # ──────────────────────────────────────────
 # Vars (override with make VAR=foo)
 # ──────────────────────────────────────────
-GO        ?= go
-WEB_DIR   ?= web
-BIN_DIR   ?= bin
+GO         ?= go
+WEB_DIR    ?= web
+BIN_DIR    ?= bin
+COMPOSE    ?= docker compose
 POWERSHELL ?= powershell.exe
 
 
@@ -24,6 +25,7 @@ prepare: setup-env
 	@echo ""
 	@echo "🟢 Ready for development! You can now run:"
 	@echo "   make dev    # Start development servers"
+	@echo "   make dev-watch # Also rebuild the Go backend on changes"
 	@echo "   make prod   # Build and start production"
 
 # ──────────────────────────────────────────
@@ -32,27 +34,32 @@ prepare: setup-env
 .PHONY: dev
 dev: setup-env
 	@echo "🟢  Dev UI + live reload → http://localhost  |  API → http://localhost:8080"
-	docker-compose -f docker-compose.yml -f docker-compose.dev.yml up --build --remove-orphans
+	$(COMPOSE) -f docker-compose.yml -f docker-compose.dev.yml up --build --remove-orphans
+
+.PHONY: dev-watch
+dev-watch: setup-env
+	@echo "🟢  Dev UI + live reload → http://localhost  |  API + rebuilds → http://localhost:8080"
+	$(COMPOSE) -f docker-compose.yml -f docker-compose.dev.yml up --build --watch --remove-orphans
 
 .PHONY: gpudev
 gpudev: setup-env
 	@echo "🟢  GPU dev UI + live reload → http://localhost  |  API → http://localhost:8080"
-	docker compose -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.gpu.yml up --build --remove-orphans
+	$(COMPOSE) -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.gpu.yml up --build --remove-orphans
 
 .PHONY: prod
 prod:
-	docker-compose build app
-	docker-compose up
+	$(COMPOSE) build app
+	$(COMPOSE) up
 	@echo "🟢  Production services up  |  Access → http://localhost"
 
 .PHONY: prod-gpu
 prod-gpu:
-	docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
+	$(COMPOSE) -f docker-compose.yml -f docker-compose.gpu.yml up --build
 
 .PHONY: prod-pull
 prod-pull:
-	docker-compose -f docker-compose.yml -f docker-compose.pull.yml pull
-	docker-compose -f docker-compose.yml -f docker-compose.pull.yml up
+	$(COMPOSE) -f docker-compose.yml -f docker-compose.pull.yml pull
+	$(COMPOSE) -f docker-compose.yml -f docker-compose.pull.yml up
 	@echo "🟢  Production services up  |  Access → http://localhost"
 # ──────────────────────────────────────────
 # BACK-END  (Go + pgx)
@@ -82,5 +89,5 @@ clean:
 
 .PHONY: clean-all
 clean-all: clean
-	docker-compose down -v
+	$(COMPOSE) down -v
 	@echo "🧹  Cleaned everything including Docker volumes"

@@ -1,32 +1,45 @@
+# syntax=docker/dockerfile:1
+
 # ---------- common build args ----------
+# Update the Linux wheel pins in cpu-ort when bumping this release.
 ARG ONNXRUNTIME_VERSION=1.31.1
 ARG LIBVIPS_VERSION=8.18.8
 ARG GO_VERSION=1.26.11
 
 # ---------- UI assets ----------
-FROM node:26-bookworm AS ui-build
+FROM --platform=$BUILDPLATFORM node:26-bookworm-slim AS ui-build
 WORKDIR /src/web
-COPY web/package*.json ./
-RUN npm ci
-COPY web .
+COPY web/package.json web/package-lock.json web/.npmrc ./
+RUN --mount=type=cache,id=npm-cache,target=/root/.npm \
+    npm ci --no-audit --no-fund
+COPY web/tsconfig.json web/vite.config.ts ./
+COPY web/src ./src
+COPY web/static ./static
 RUN npm run build
 
-# ---------- CPU builder ----------
-FROM golang:1.26-bookworm AS cpu-builder
-ARG TARGETARCH
-ARG ONNXRUNTIME_VERSION
+FROM --platform=$BUILDPLATFORM scratch AS ui-assets
+COPY --from=ui-build /src/web/build /
+
+# ---------- CPU libvips ----------
+FROM debian:bookworm-slim AS cpu-libvips
 ARG LIBVIPS_VERSION
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential ca-certificates pkg-config git meson ninja-build python3 \
+RUN --mount=type=cache,id=apt-cache-bookworm-vips,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-bookworm-vips,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+ && apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates pkg-config meson ninja-build python3 \
     libglib2.0-dev libexpat1-dev zlib1g-dev libjpeg62-turbo-dev libpng-dev \
-    libtiff-dev libwebp-dev libexif-dev liborc-0.4-dev libheif-dev wget \
- && rm -rf /var/lib/apt/lists/*
+    libtiff-dev libwebp-dev libexif-dev liborc-0.4-dev libheif-dev wget xz-utils
+
 RUN set -eux; \
-    git clone --depth 1 --branch v${LIBVIPS_VERSION} https://github.com/libvips/libvips.git /tmp/libvips; \
+    wget -qO /tmp/vips.tar.xz "https://github.com/libvips/libvips/releases/download/v${LIBVIPS_VERSION}/vips-${LIBVIPS_VERSION}.tar.xz"; \
+    mkdir -p /tmp/libvips; \
+    tar -xJf /tmp/vips.tar.xz -C /tmp/libvips --strip-components=1; \
     cd /tmp/libvips; \
     meson setup build \
       --prefix=/opt/libvips --libdir=lib \
+      --strip \
       -Dexamples=false \
       -Dintrospection=disabled \
       -Ddeprecated=true \
@@ -40,73 +53,128 @@ RUN set -eux; \
       -Db_lto=true -Db_ndebug=true; \
     meson compile -C build; \
     meson install -C build; \
-    cd /; rm -rf /tmp/libvips
+    find /opt/libvips -type f -name "*.so*" -exec sh -c 'for f; do strip --strip-unneeded "$f" || true; done' sh {} +; \
+    cd /; rm -rf /tmp/libvips /tmp/vips.tar.xz
+
+# ---------- ONNX Runtime package tools ----------
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS ort-tools
+RUN --mount=type=cache,id=apt-cache-bookworm-build,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-bookworm-build,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+ && apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates unzip wget
+
+# ---------- CPU ONNX Runtime ----------
+FROM ort-tools AS cpu-ort
+ARG TARGETARCH
+ARG ONNXRUNTIME_VERSION
+
+# Use the pinned Linux wheel for the default release. A version override can
+# still use Microsoft's multi-platform NuGet package.
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+        amd64) \
+            nuget_arch=x64; wheel_arch=x86_64; \
+            wheel_path=eb/27/c6a823bac55b2977bea2027c3ec9393a2c1002cb9a09eb40354563e02730; \
+            wheel_sha256=1f3dea47f2f0e5117c2404cea7d21fd253ae7836a3bf167a501cdfbb2600d536 ;; \
+        arm64) \
+            nuget_arch=arm64; wheel_arch=aarch64; \
+            wheel_path=ba/e4/1ed1a7a5f4702d899091fa2b976d377995250c307326ec8dc9ae6378aa13; \
+            wheel_sha256=0b9a492176886992e0e875f06bc0367e333f5fff11711a2d642e18b02f3009cc ;; \
+        *) echo "Unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    package=/tmp/onnxruntime-package; \
+    if [ "${ONNXRUNTIME_VERSION}" = 1.31.1 ]; then \
+        wheel="onnxruntime-${ONNXRUNTIME_VERSION}-cp312-cp312-manylinux_2_28_${wheel_arch}.whl"; \
+        wget -nv -O "$package" "https://files.pythonhosted.org/packages/${wheel_path}/${wheel}"; \
+        printf '%s  %s\n' "$wheel_sha256" "$package" | sha256sum --check; \
+        unzip -qj "$package" \
+          "onnxruntime/capi/libonnxruntime.so.${ONNXRUNTIME_VERSION}" \
+          "onnxruntime/capi/libonnxruntime_providers_shared.so" \
+          "onnxruntime/LICENSE" "onnxruntime/ThirdPartyNotices.txt" -d /tmp/onnxruntime; \
+        mv "/tmp/onnxruntime/libonnxruntime.so.${ONNXRUNTIME_VERSION}" /tmp/onnxruntime/libonnxruntime.so; \
+    else \
+        onnx_pkg=microsoft.ml.onnxruntime; \
+        wget -nv -O "$package" "https://api.nuget.org/v3-flatcontainer/${onnx_pkg}/${ONNXRUNTIME_VERSION}/${onnx_pkg}.${ONNXRUNTIME_VERSION}.nupkg"; \
+        unzip -qj "$package" "runtimes/linux-${nuget_arch}/native/libonnxruntime*.so" \
+          "LICENSE" "ThirdPartyNotices.txt" -d /tmp/onnxruntime; \
+    fi; \
+    mkdir -p /opt/onnxruntime/lib; \
+    cp /tmp/onnxruntime/libonnxruntime*.so /opt/onnxruntime/lib/; \
+    cp /tmp/onnxruntime/LICENSE /tmp/onnxruntime/ThirdPartyNotices.txt /opt/onnxruntime/; \
+    ln -s libonnxruntime.so /opt/onnxruntime/lib/libonnxruntime.so.1; \
+    ln -s libonnxruntime.so /opt/onnxruntime/lib/onnxruntime.so; \
+    rm -rf /tmp/onnxruntime "$package"
+
+# ---------- Go toolchain and CPU builder ----------
+FROM golang:${GO_VERSION}-bookworm AS go-toolchain
+
+FROM go-toolchain AS cpu-go-base
+
+RUN --mount=type=cache,id=apt-cache-bookworm-go,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-bookworm-go,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+ && apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config libglib2.0-dev libexpat1-dev zlib1g-dev libjpeg62-turbo-dev \
+    libpng-dev libtiff-dev libwebp-dev libexif-dev liborc-0.4-dev
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY --from=cpu-libvips /opt/libvips /opt/libvips
 ENV PKG_CONFIG_PATH="/opt/libvips/lib/pkgconfig:/opt/libvips/lib/x86_64-linux-gnu/pkgconfig:/opt/libvips/lib/aarch64-linux-gnu/pkgconfig"
 ENV LD_LIBRARY_PATH="/opt/libvips/lib:/opt/libvips/lib/x86_64-linux-gnu:/opt/libvips/lib/aarch64-linux-gnu"
 RUN pkg-config --modversion vips && pkg-config --cflags --libs vips
 
-WORKDIR /src
-COPY go.mod go.sum ./
-RUN go mod download
+COPY cmd ./cmd
+COPY internal ./internal
+COPY web/formats.go ./web/formats.go
+COPY web/src/lib/media-formats.json ./web/src/lib/media-formats.json
 
-# Microsoft's NuGet package includes the native CPU library for both Linux architectures.
-# The Go binding opens onnxruntime.so at startup.
-RUN set -eux; \
-    case "${TARGETARCH}" in \
-        amd64) onnx_arch=x64 ;; \
-        arm64) onnx_arch=arm64 ;; \
-        *) echo "Unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
-    esac; \
-    onnx_pkg=microsoft.ml.onnxruntime; \
-    wget -nv -O /tmp/onnxruntime.nupkg "https://api.nuget.org/v3-flatcontainer/${onnx_pkg}/${ONNXRUNTIME_VERSION}/${onnx_pkg}.${ONNXRUNTIME_VERSION}.nupkg"; \
-    python3 -m zipfile -e /tmp/onnxruntime.nupkg /tmp/onnxruntime; \
-    mkdir -p /opt/onnxruntime/lib; \
-    cp /tmp/onnxruntime/runtimes/linux-${onnx_arch}/native/libonnxruntime*.so /opt/onnxruntime/lib/; \
-    cp -r /tmp/onnxruntime/build/native/include /opt/onnxruntime/; \
-    cp /tmp/onnxruntime/LICENSE /tmp/onnxruntime/ThirdPartyNotices.txt /opt/onnxruntime/; \
-    ln -s libonnxruntime.so /opt/onnxruntime/lib/libonnxruntime.so.1; \
-    ln -s libonnxruntime.so /opt/onnxruntime/lib/onnxruntime.so; \
-    rm -rf /tmp/onnxruntime /tmp/onnxruntime.nupkg
-
-COPY . .
-RUN rm -rf internal/assets/build
-COPY --from=ui-build /src/web/build ./internal/assets/build
-
-ENV CGO_CFLAGS="-I/opt/onnxruntime/include"
-ENV CGO_LDFLAGS="-L/opt/onnxruntime/lib -lonnxruntime"
-ENV LD_LIBRARY_PATH="/opt/onnxruntime/lib:/opt/libvips/lib:/opt/libvips/lib/x86_64-linux-gnu:/opt/libvips/lib/aarch64-linux-gnu:${LD_LIBRARY_PATH}"
-
-RUN CGO_ENABLED=1 go build -tags="embeddings" -trimpath -ldflags="-s -w" -o /bin/erabooru ./cmd/server \
- && (strip /bin/erabooru || true)
-RUN find /opt/libvips -type f -name "*.so*" -exec sh -c 'for f; do strip --strip-unneeded "$f" || true; done' sh {} +
-
-# ---------- GPU builder ----------
-FROM ubuntu:22.04 AS gpu-builder
+# Go's cache does not detect changes to native libraries used by cgo.
 ARG TARGETARCH
-ARG ONNXRUNTIME_VERSION
 ARG LIBVIPS_VERSION
-ARG GO_VERSION
+
+FROM cpu-go-base AS cpu-vet
+RUN --mount=type=cache,id=go-build-bookworm-${TARGETARCH}-vips-${LIBVIPS_VERSION},target=/root/.cache/go-build \
+    CGO_ENABLED=1 go vet -tags=embeddings ./...
+
+FROM cpu-go-base AS cpu-dev-go
+RUN --mount=type=cache,id=go-build-bookworm-${TARGETARCH}-vips-${LIBVIPS_VERSION},target=/root/.cache/go-build \
+    CGO_ENABLED=1 go build -tags="embeddings" -trimpath -ldflags="-s -w" -o /bin/erabooru ./cmd/server \
+ && (strip /bin/erabooru || true)
+
+FROM cpu-go-base AS cpu-go
+COPY --from=ui-assets / ./internal/assets/build
+RUN --mount=type=cache,id=go-build-bookworm-${TARGETARCH}-vips-${LIBVIPS_VERSION},target=/root/.cache/go-build \
+    test -s internal/assets/build/index.html \
+ && CGO_ENABLED=1 go build -tags="embeddings" -trimpath -ldflags="-s -w" -o /bin/erabooru ./cmd/server \
+ && (strip /bin/erabooru || true)
+
+# ---------- GPU libvips ----------
+FROM ubuntu:22.04 AS gpu-libvips
+ARG TARGETARCH
+ARG LIBVIPS_VERSION
 
 RUN if [ "${TARGETARCH:-amd64}" != "amd64" ]; then echo "gpu-cuda12 target requires linux/amd64" >&2; exit 1; fi
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential ca-certificates pkg-config git meson ninja-build python3 \
-    curl libglib2.0-dev libexpat1-dev zlib1g-dev libjpeg-turbo8-dev libpng-dev \
-    libtiff-dev libwebp-dev libexif-dev liborc-0.4-dev libheif-dev wget \
- && rm -rf /var/lib/apt/lists/*
-
-RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o /tmp/go.tar.gz \
- && tar -C /usr/local -xzf /tmp/go.tar.gz \
- && rm /tmp/go.tar.gz
-ENV GOROOT=/usr/local/go
-ENV GOPATH=/go
-ENV PATH="${GOROOT}/bin:${GOPATH}/bin:${PATH}"
+RUN --mount=type=cache,id=apt-cache-ubuntu-vips,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-ubuntu-vips,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+ && apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates pkg-config meson ninja-build python3 \
+    libglib2.0-dev libexpat1-dev zlib1g-dev libjpeg-turbo8-dev libpng-dev \
+    libtiff-dev libwebp-dev libexif-dev liborc-0.4-dev libheif-dev wget xz-utils
 
 RUN set -eux; \
-    git clone --depth 1 --branch v${LIBVIPS_VERSION} https://github.com/libvips/libvips.git /tmp/libvips; \
+    wget -qO /tmp/vips.tar.xz "https://github.com/libvips/libvips/releases/download/v${LIBVIPS_VERSION}/vips-${LIBVIPS_VERSION}.tar.xz"; \
+    mkdir -p /tmp/libvips; \
+    tar -xJf /tmp/vips.tar.xz -C /tmp/libvips --strip-components=1; \
     cd /tmp/libvips; \
     meson setup build \
       --prefix=/opt/libvips --libdir=lib \
+      --strip \
       -Dexamples=false \
       -Dintrospection=disabled \
       -Ddeprecated=true \
@@ -120,77 +188,128 @@ RUN set -eux; \
       -Db_lto=true -Db_ndebug=true; \
     meson compile -C build; \
     meson install -C build; \
-    cd /; rm -rf /tmp/libvips
-ENV PKG_CONFIG_PATH="/opt/libvips/lib/pkgconfig:/opt/libvips/lib/x86_64-linux-gnu/pkgconfig"
-ENV LD_LIBRARY_PATH="/opt/libvips/lib:/opt/libvips/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH}"
-RUN pkg-config --modversion vips && pkg-config --cflags --libs vips
+    find /opt/libvips -type f -name "*.so*" -exec sh -c 'for f; do strip --strip-unneeded "$f" || true; done' sh {} +; \
+    cd /; rm -rf /tmp/libvips /tmp/vips.tar.xz
+
+# ---------- GPU ONNX Runtime ----------
+FROM ort-tools AS gpu-ort
+ARG TARGETARCH
+ARG ONNXRUNTIME_VERSION
+
+RUN if [ "${TARGETARCH:-amd64}" != "amd64" ]; then echo "gpu-cuda12 target requires linux/amd64" >&2; exit 1; fi
+
+# The CUDA 12 build is published on Microsoft's dedicated NuGet feed.
+RUN set -eux; \
+    onnx_pkg=microsoft.ml.onnxruntime.gpu.linux; \
+    nuget_feed=https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-12/nuget/v3/flat2; \
+    wget -nv -O /tmp/onnxruntime.nupkg "${nuget_feed}/${onnx_pkg}/${ONNXRUNTIME_VERSION}/${onnx_pkg}.${ONNXRUNTIME_VERSION}.nupkg"; \
+    unzip -q /tmp/onnxruntime.nupkg \
+      'runtimes/linux-x64/native/libonnxruntime*.so' \
+      'LICENSE' 'ThirdPartyNotices.txt' -d /tmp/onnxruntime; \
+    mkdir -p /opt/onnxruntime/lib; \
+    cp /tmp/onnxruntime/runtimes/linux-x64/native/libonnxruntime*.so /opt/onnxruntime/lib/; \
+    cp /tmp/onnxruntime/LICENSE /tmp/onnxruntime/ThirdPartyNotices.txt /opt/onnxruntime/; \
+    test -f /opt/onnxruntime/lib/libonnxruntime_providers_cuda.so; \
+    ln -s libonnxruntime.so /opt/onnxruntime/lib/libonnxruntime.so.1; \
+    ln -s libonnxruntime.so /opt/onnxruntime/lib/onnxruntime.so; \
+    rm -rf /tmp/onnxruntime /tmp/onnxruntime.nupkg
+
+# ---------- GPU Go builder ----------
+FROM ubuntu:22.04 AS gpu-go
+ARG TARGETARCH
+
+RUN if [ "${TARGETARCH:-amd64}" != "amd64" ]; then echo "gpu-cuda12 target requires linux/amd64" >&2; exit 1; fi
+
+RUN --mount=type=cache,id=apt-cache-ubuntu-go,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-ubuntu-go,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+ && apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates pkg-config libglib2.0-dev libexpat1-dev \
+    zlib1g-dev libjpeg-turbo8-dev libpng-dev libtiff-dev libwebp-dev \
+    libexif-dev liborc-0.4-dev
+
+COPY --from=go-toolchain /usr/local/go /usr/local/go
+ENV GOROOT=/usr/local/go
+ENV GOPATH=/go
+ENV PATH="${GOROOT}/bin:${GOPATH}/bin:${PATH}"
 
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 
-RUN set -eux; \
-    onnx_pkg="onnxruntime-linux-x64-gpu_cuda12-${ONNXRUNTIME_VERSION}.tgz"; \
-    wget -q "https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/${onnx_pkg}"; \
-    tar -xzf "${onnx_pkg}"; \
-    onnx_dir="${onnx_pkg%.tgz}"; \
-    mkdir -p /opt/onnxruntime; \
-    cp -r "${onnx_dir}/"* /opt/onnxruntime/; \
-    ln -sf /opt/onnxruntime/lib/libonnxruntime.so.${ONNXRUNTIME_VERSION} /opt/onnxruntime/lib/onnxruntime.so; \
-    rm -rf "${onnx_dir}"*
+COPY --from=gpu-libvips /opt/libvips /opt/libvips
+ENV PKG_CONFIG_PATH="/opt/libvips/lib/pkgconfig:/opt/libvips/lib/x86_64-linux-gnu/pkgconfig"
+ENV LD_LIBRARY_PATH="/opt/libvips/lib:/opt/libvips/lib/x86_64-linux-gnu"
+RUN pkg-config --modversion vips && pkg-config --cflags --libs vips
 
-COPY . .
-RUN rm -rf internal/assets/build
-COPY --from=ui-build /src/web/build ./internal/assets/build
+COPY cmd ./cmd
+COPY internal ./internal
+COPY web/formats.go ./web/formats.go
+COPY web/src/lib/media-formats.json ./web/src/lib/media-formats.json
+COPY --from=ui-assets / ./internal/assets/build
 
-ENV CGO_CFLAGS="-I/opt/onnxruntime/include"
-ENV CGO_LDFLAGS="-L/opt/onnxruntime/lib -lonnxruntime"
-ENV LD_LIBRARY_PATH="/opt/onnxruntime/lib:/opt/libvips/lib:/opt/libvips/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH}"
-
-RUN CGO_ENABLED=1 go build -tags="embeddings" -trimpath -ldflags="-s -w" -o /bin/erabooru ./cmd/server \
+ARG LIBVIPS_VERSION
+RUN --mount=type=cache,id=go-build-jammy-${TARGETARCH}-vips-${LIBVIPS_VERSION},target=/root/.cache/go-build \
+    test -s internal/assets/build/index.html \
+ && CGO_ENABLED=1 go build -tags="embeddings" -trimpath -ldflags="-s -w" -o /bin/erabooru ./cmd/server \
  && (strip /bin/erabooru || true)
-RUN find /opt/libvips -type f -name "*.so*" -exec sh -c 'for f; do strip --strip-unneeded "$f" || true; done' sh {} +
 
-# ---------- CPU runtime ----------
-FROM debian:bookworm-slim AS cpu
-RUN set -eux; \
+# ---------- CPU runtime base ----------
+FROM mwader/static-ffmpeg:9.0.2-1@sha256:f5d100184884eb3e82b0eb14bb5ebf98da99826ac824989720297fb9ef21c822 AS cpu-ffmpeg
+
+FROM debian:bookworm-slim AS cpu-base
+RUN --mount=type=cache,id=apt-cache-bookworm-runtime,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-bookworm-runtime,target=/var/lib/apt/lists,sharing=locked \
+    set -eux; \
+    rm -f /etc/apt/apt.conf.d/docker-clean; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-        ca-certificates ffmpeg libc6 libgcc-s1 libstdc++6 \
+        ca-certificates libglib2.0-0 libexpat1 zlib1g libc6 libgcc-s1 libstdc++6 \
         liborc-0.4-0 libjpeg62-turbo libpng16-16 libtiff6 \
         libwebp7 libwebpdemux2 libwebpmux3 libexif12 libheif1 wget; \
-    rm -rf /var/lib/apt/lists/*; \
     useradd --system --uid 65532 --create-home app; \
-    mkdir -p /data/media /cache/models; chown -R app /data/media /cache
-COPY --from=cpu-builder /opt/libvips/lib /opt/libvips/lib
-COPY --from=cpu-builder /opt/libvips/share /opt/libvips/share
-COPY --from=cpu-builder /opt/onnxruntime /opt/onnxruntime
+    mkdir -p /data/media /cache/models; chown -R app /data/media /cache; \
+    printf '%s\n' '#!/bin/sh' 'exec wget -q -O /dev/null http://127.0.0.1:8080/health' > /healthcheck; \
+    chmod 0755 /healthcheck
+COPY --from=cpu-libvips /opt/libvips/lib /opt/libvips/lib
+COPY --from=cpu-libvips /opt/libvips/share /opt/libvips/share
+COPY --from=cpu-ort /opt/onnxruntime /opt/onnxruntime
+COPY --from=cpu-ffmpeg /ffmpeg /ffprobe /usr/local/bin/
+COPY --from=cpu-ffmpeg /versions.json /usr/share/doc/ffmpeg/versions.json
 ENV LD_LIBRARY_PATH="/opt/onnxruntime/lib:/opt/libvips/lib:/opt/libvips/lib/x86_64-linux-gnu:/opt/libvips/lib/aarch64-linux-gnu"
-COPY --from=cpu-builder /bin/erabooru /erabooru
-RUN printf '%s\n' '#!/bin/sh' 'exec wget -q -O /dev/null http://127.0.0.1:8080/health' > /healthcheck \
- && chmod 0755 /healthcheck
+
+FROM cpu-base AS cpu-dev
+COPY --from=cpu-dev-go /bin/erabooru /erabooru
+USER app
+EXPOSE 8080
+ENTRYPOINT ["/erabooru"]
+
+FROM cpu-base AS cpu
+COPY --from=cpu-go /bin/erabooru /erabooru
 USER app
 EXPOSE 8080
 ENTRYPOINT ["/erabooru"]
 
 # ---------- GPU runtime ----------
 FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu22.04 AS gpu-cuda12
-RUN set -eux; \
+RUN --mount=type=cache,id=apt-cache-ubuntu-runtime,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-ubuntu-runtime,target=/var/lib/apt/lists,sharing=locked \
+    set -eux; \
+    rm -f /etc/apt/apt.conf.d/docker-clean; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
         ca-certificates ffmpeg libgcc-s1 libstdc++6 \
         libjpeg-turbo8 libpng16-16 libtiff5 \
         libwebp7 libwebpdemux2 libwebpmux3 libexif12 liborc-0.4-0 libheif1 wget; \
-    rm -rf /var/lib/apt/lists/*; \
     useradd --system --uid 65532 --create-home app; \
-    mkdir -p /data/media /cache/models; chown -R app /data/media /cache
-COPY --from=gpu-builder /opt/libvips/lib /opt/libvips/lib
-COPY --from=gpu-builder /opt/libvips/share /opt/libvips/share
-COPY --from=gpu-builder /opt/onnxruntime /opt/onnxruntime
+    mkdir -p /data/media /cache/models; chown -R app /data/media /cache; \
+    printf '%s\n' '#!/bin/sh' 'exec wget -q -O /dev/null http://127.0.0.1:8080/health' > /healthcheck; \
+    chmod 0755 /healthcheck
+COPY --from=gpu-libvips /opt/libvips/lib /opt/libvips/lib
+COPY --from=gpu-libvips /opt/libvips/share /opt/libvips/share
+COPY --from=gpu-ort /opt/onnxruntime /opt/onnxruntime
 ENV LD_LIBRARY_PATH="/opt/onnxruntime/lib:/opt/libvips/lib:/opt/libvips/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH}"
-COPY --from=gpu-builder /bin/erabooru /erabooru
-RUN printf '%s\n' '#!/bin/sh' 'exec wget -q -O /dev/null http://127.0.0.1:8080/health' > /healthcheck \
- && chmod 0755 /healthcheck
+COPY --from=gpu-go /bin/erabooru /erabooru
 USER app
 EXPOSE 8080
 ENTRYPOINT ["/erabooru"]
