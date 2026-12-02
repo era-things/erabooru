@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"strings"
@@ -19,15 +20,18 @@ type tagSummary struct {
 	Count int    `json:"count"`
 }
 
-func RegisterTagRoutes(r *gin.Engine, pool *pgxpool.Pool) {
+func RegisterTagRoutes(r *gin.Engine, pool *pgxpool.Pool, engine *embed.Engine, vectorStore *search.VectorStore) {
 	r.GET("/api/tags", listTagsHandler(pool))
 	r.GET("/api/tags/suggest", suggestTagsHandler(pool))
-	r.GET("/api/tags/review", tagReviewHandler(pool, func() []string {
-		return embed.ActiveProfile().CompatibleIDs()
+	r.GET("/api/tags/review", tagReviewHandler(pool, vectorStore, func() []string {
+		if engine == nil {
+			return nil
+		}
+		return engine.ActiveProfile().CompatibleIDs()
 	}))
 }
 
-func tagReviewHandler(pool *pgxpool.Pool, profiles func() []string) gin.HandlerFunc {
+func tagReviewHandler(pool *pgxpool.Pool, vectorStore *search.VectorStore, profiles func() []string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		tag := strings.TrimSpace(c.Query("tag"))
 		if tag == "" || tag == "tagme" {
@@ -40,31 +44,27 @@ func tagReviewHandler(pool *pgxpool.Pool, profiles func() []string) gin.HandlerF
 			tagLearningError(c, err)
 			return
 		}
-		defer tx.Rollback(ctx)
+		defer tx.Rollback(context.WithoutCancel(ctx))
 		cursor := c.Query("cursor")
-		profile, err := search.TagReviewProfile(ctx, tx, tag, cursor, profiles())
+		var activeProfiles []string
+		if profiles != nil {
+			activeProfiles = profiles()
+		}
+		profile, err := search.TagReviewProfile(ctx, tx, tag, cursor, activeProfiles)
 		if err != nil {
 			tagLearningError(c, err)
 			return
 		}
-		var filter string
-		if err := tx.QueryRow(ctx, `SELECT f.value FROM app_settings s
- JOIN hidden_tag_filter f ON f.id=s.active_hidden_filter_id
- WHERE s.singleton`).Scan(&filter); err != nil {
+		filter, err := db.ActiveHiddenTagFilterValue(ctx, tx)
+		if err != nil {
 			tagLearningError(c, err)
 			return
 		}
-		var examples []db.Media
-		// The client keeps representatives while paging through suggestions.
+		repLimit := 0
 		if cursor == "" {
-			examples, _, err = search.TagReviewMedia(ctx, tx, tag, profile, filter, true, 4, "")
-			if err != nil {
-				tagLearningError(c, err)
-				return
-			}
+			repLimit = 4
 		}
-		// Return a client error for malformed pagination cursors.
-		items, next, err := search.TagReviewMedia(ctx, tx, tag, profile, filter, false, 40, cursor)
+		examples, items, next, err := vectorStore.TagReviewPage(ctx, tx, tag, profile, filter, repLimit, 40, cursor)
 		if err != nil {
 			tagLearningError(c, err)
 			return

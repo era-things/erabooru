@@ -26,7 +26,7 @@ var vipsOnce sync.Once
 
 func ensureVips() {
 	vipsOnce.Do(func() {
-		vips.Startup(&vips.Config{ConcurrencyLevel: ResourceThreads("VIPS_CONCURRENCY", 1)})
+		vips.Startup(&vips.Config{ConcurrencyLevel: VipsConcurrency()})
 	})
 }
 

@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"gonum.org/v1/gonum/floats"
+	"gonum.org/v1/gonum/mat"
 	"gonum.org/v1/gonum/optimize"
 )
 
@@ -30,19 +31,15 @@ const (
 	Unlabeled
 )
 
-type example struct {
-	x      []float64
-	source Source
-}
-
 // Dataset retains all explicit rejections and weak contrast examples along with a
-// bounded reservoir sample of positives so training stays in memory.
+// bounded reservoir sample of positives in one contiguous row-major matrix.
 type Dataset struct {
-	dims   int
-	rows   []example
-	posIdx []int
-	rng    *rand.Rand
-	Counts [3]int
+	dims    int
+	data    []float64
+	sources []Source
+	posIdx  []int
+	rng     *rand.Rand
+	Counts  [3]int
 }
 
 // Dimensions returns the embedding width observed across added examples.
@@ -73,7 +70,8 @@ func (d *Dataset) Add(x []float32, source Source) error {
 			d.rng = rand.New(rand.NewPCG(1, 1))
 		}
 		if slot := d.rng.IntN(d.Counts[Positive] + 1); slot < memoryRows {
-			dst := d.rows[d.posIdx[slot]].x
+			offset := d.posIdx[slot] * d.dims
+			dst := d.data[offset : offset+d.dims]
 			for i, v := range x {
 				dst[i] = float64(v) * scale
 			}
@@ -81,14 +79,16 @@ func (d *Dataset) Add(x []float32, source Source) error {
 		d.Counts[source]++
 		return nil
 	}
-	vec := make([]float64, d.dims)
+	offset := len(d.data)
+	d.data = slices.Grow(d.data, d.dims)[:offset+d.dims]
+	dst := d.data[offset : offset+d.dims]
 	for i, v := range x {
-		vec[i] = float64(v) * scale
+		dst[i] = float64(v) * scale
 	}
 	if source == Positive {
-		d.posIdx = append(d.posIdx, len(d.rows))
+		d.posIdx = append(d.posIdx, len(d.sources))
 	}
-	d.rows = append(d.rows, example{x: vec, source: source})
+	d.sources = append(d.sources, source)
 	d.Counts[source]++
 	return nil
 }
@@ -114,35 +114,44 @@ func (d *Dataset) weights() [3]float64 {
 	return w
 }
 
-func (d *Dataset) lossAndGrad(ctx context.Context, params []float64, classWeights [3]float64, grad []float64) (float64, error) {
-	clear(grad)
+func (d *Dataset) lossAndGrad(ctx context.Context, xMat *mat.Dense, xtMat mat.Matrix, params []float64, classWeights [3]float64, scores, factors, grad []float64) (float64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	n := len(d.sources)
 	w := params[:d.dims]
-	gradW := grad[:d.dims]
-	loss := 0.5 * regularization * floats.Dot(w, w)
-	floats.AddScaled(gradW, regularization, w)
 	bias := params[d.dims]
-	for i := range d.rows {
-		if i&63 == 0 && ctx.Err() != nil {
+	gradW := grad[:d.dims]
+
+	mat.NewVecDense(n, scores).MulVec(xMat, mat.NewVecDense(d.dims, w))
+
+	loss := 0.5 * regularization * floats.Dot(w, w)
+	var gradBias float64
+	for i, src := range d.sources {
+		if i&255 == 0 && ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
-		row := &d.rows[i]
-		score := bias + floats.Dot(row.x, w)
+		score := bias + scores[i]
 		sign := 1.0
-		if row.source == Positive {
+		if src == Positive {
 			sign = -1
 		}
 		z := sign * score
 		exp := math.Exp(-math.Abs(z))
-		weight := classWeights[row.source]
+		weight := classWeights[src]
 		loss += weight * (max(z, 0) + math.Log1p(exp))
 		sigmoid := 1 / (1 + exp)
 		if z < 0 {
 			sigmoid *= exp
 		}
 		factor := weight * sign * sigmoid
-		floats.AddScaled(gradW, factor, row.x)
-		grad[d.dims] += factor
+		factors[i] = factor
+		gradBias += factor
 	}
+
+	mat.NewVecDense(d.dims, gradW).MulVec(xtMat, mat.NewVecDense(n, factors))
+	floats.AddScaled(gradW, regularization, w)
+	grad[d.dims] = gradBias
 	return loss, nil
 }
 
@@ -154,6 +163,12 @@ func (d *Dataset) Fit(ctx context.Context, initial []float64) ([]float64, error)
 	if len(initial) != d.dims+1 {
 		initial = make([]float64, d.dims+1)
 	}
+	n := len(d.sources)
+	xMat := mat.NewDense(n, d.dims, d.data)
+	xtMat := xMat.T()
+	scores := make([]float64, n)
+	factors := make([]float64, n)
+
 	classWeights := d.weights()
 	lastX := make([]float64, d.dims+1)
 	lastGrad := make([]float64, d.dims+1)
@@ -166,7 +181,7 @@ func (d *Dataset) Fit(ctx context.Context, initial []float64) ([]float64, error)
 		if haveCache && slices.Equal(x, lastX) {
 			return
 		}
-		lastLoss, evalErr = d.lossAndGrad(ctx, x, classWeights, lastGrad)
+		lastLoss, evalErr = d.lossAndGrad(ctx, xMat, xtMat, x, classWeights, scores, factors, lastGrad)
 		if evalErr == nil {
 			copy(lastX, x)
 			haveCache = true

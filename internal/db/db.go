@@ -18,7 +18,10 @@ import (
 	pgxvec "github.com/pgvector/pgvector-go/pgx"
 )
 
-var ErrDefaultFilter = errors.New("cannot delete the default hidden tag filter")
+var (
+	ErrDefaultFilter    = errors.New("cannot delete the default hidden tag filter")
+	ErrInvalidEmbedding = errors.New("embedding norm must be positive")
+)
 
 type Media struct {
 	ID           string
@@ -30,7 +33,6 @@ type Media struct {
 	Width        int
 	Height       int
 	Duration     *int
-	VipsPreview  bool
 	Size         int64
 	UploadedAt   time.Time
 	Tags         []Tag
@@ -50,16 +52,36 @@ type DateValue struct {
 }
 
 type Embedding struct {
-	Space  string
-	Status string
-	Error  *string
-	Value  pgvector.Vector
+	Space  string          `json:"space"`
+	Status string          `json:"status"`
+	Error  *string         `json:"error"`
+	Value  pgvector.Vector `json:"-"`
 }
 
 const (
 	DefaultEmbeddingSpace = "vision"
-	currentSchemaVersion  = 12
+	currentSchemaVersion  = 14
 )
+
+// WithTx runs fn inside a read-write transaction, reusing tx if q is already a pgx.Tx.
+func WithTx(ctx context.Context, q any, fn func(pgx.Tx) error) error {
+	if tx, ok := q.(pgx.Tx); ok {
+		return fn(tx)
+	}
+	pool, ok := q.(*pgxpool.Pool)
+	if !ok {
+		return fmt.Errorf("unsupported query runner %T", q)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
 
 // WithReadTx runs fn inside a read-only transaction, reusing tx if q is already
 // a pgx.Tx or opening one from a *pgxpool.Pool.
@@ -71,11 +93,11 @@ func WithReadTx(ctx context.Context, q any, fn func(pgx.Tx) error) error {
 	if !ok {
 		return fmt.Errorf("unsupported query runner %T", q)
 	}
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(context.WithoutCancel(ctx))
 	if err := fn(tx); err != nil {
 		return err
 	}
@@ -101,9 +123,29 @@ func NormalizeVector(v []float32) ([]float32, float64) {
 	return out, norm
 }
 
-func toStoredHalfVector(v pgvector.Vector) pgvector.HalfVector {
-	norm, _ := NormalizeVector(v.Slice())
-	return pgvector.NewHalfVector(norm)
+func toStoredHalfVector(v pgvector.Vector) (pgvector.HalfVector, int, bool) {
+	norm, l2 := NormalizeVector(v.Slice())
+	if l2 == 0 || len(norm) == 0 {
+		return pgvector.HalfVector{}, 0, false
+	}
+	return pgvector.NewHalfVector(norm), len(norm), true
+}
+
+func ensureEmbeddingProfileTx(ctx context.Context, tx pgx.Tx, space, profile string, dims int) error {
+	if profile == "" {
+		return nil
+	}
+	var expected int
+	if err := tx.QueryRow(ctx, `INSERT INTO embedding_profile (space_id, profile, dimensions)
+VALUES ($1, $2, $3)
+ON CONFLICT (space_id, profile) DO UPDATE SET dimensions = embedding_profile.dimensions
+RETURNING dimensions`, space, profile, dims).Scan(&expected); err != nil {
+		return err
+	}
+	if expected != dims {
+		return fmt.Errorf("embedding profile %s requires %d dimensions, got %d", profile, expected, dims)
+	}
+	return nil
 }
 
 type HiddenTagFilter struct {
@@ -155,8 +197,8 @@ WHERE id = $1 AND generation = $2 AND status IN ('queued', 'processing', 'retryi
 
 func CompleteIngestionTx(ctx context.Context, tx pgx.Tx, item Media) error {
 	result, err := tx.Exec(ctx, `UPDATE media SET status = 'ready', error = NULL,
-format = $3, width = $4, height = $5, duration = $6, size = $7, vips_preview = $8
-WHERE id = $1 AND generation = $2 AND status IN ('queued', 'processing', 'retrying')`, item.ID, item.Generation, item.Format, item.Width, item.Height, item.Duration, item.Size, item.VipsPreview)
+format = $3, width = $4, height = $5, duration = $6, size = $7
+WHERE id = $1 AND generation = $2 AND status IN ('queued', 'processing', 'retrying')`, item.ID, item.Generation, item.Format, item.Width, item.Height, item.Duration, item.Size)
 	if err != nil {
 		return err
 	}
@@ -187,7 +229,7 @@ func QueueEmbeddingTx(ctx context.Context, tx pgx.Tx, mediaID, generation, space
 	var oldProfile *string
 	err := tx.QueryRow(ctx, `WITH previous AS (
  SELECT profile FROM media_embedding WHERE media_id=$1 AND space_id=$2
- AND status='ready' AND value IS NOT NULL AND l2_norm(value)>0
+ AND status='ready' AND value IS NOT NULL
 ), queued AS (
  INSERT INTO media_embedding (media_id, space_id, generation, status)
 VALUES ($1, $2, $3, 'queued')
@@ -200,7 +242,12 @@ SELECT EXISTS (SELECT FROM queued), (SELECT profile FROM previous)`, mediaID, sp
 	if err != nil {
 		return false, err
 	}
-	if queued && oldProfile != nil {
+	if queued && oldProfile != nil && *oldProfile != "" {
+		if space == DefaultEmbeddingSpace {
+			if err := markClassifierPoolDirtyTx(ctx, tx); err != nil {
+				return false, err
+			}
+		}
 		return true, markDirtyEmbeddingTagsTx(ctx, tx, mediaID, space, *oldProfile)
 	}
 	return queued, nil
@@ -211,16 +258,27 @@ func ImportEmbeddingTx(ctx context.Context, tx pgx.Tx, mediaID, generation strin
 	if err := LockMediaTx(ctx, tx, mediaID); err != nil {
 		return err
 	}
-	var usable bool
+	hv, dims, ok := toStoredHalfVector(value)
+	if !ok {
+		return ErrInvalidEmbedding
+	}
 	activeProfile := embeddingProfile(profile)
-	err := tx.QueryRow(ctx, `INSERT INTO media_embedding (media_id, space_id, generation, status, value, profile)
-SELECT id, $3, generation, 'ready', $4, $5 FROM media WHERE id=$1 AND generation=$2
-RETURNING l2_norm(value)>0`, mediaID, generation, DefaultEmbeddingSpace, toStoredHalfVector(value), activeProfile).Scan(&usable)
+	if err := ensureEmbeddingProfileTx(ctx, tx, DefaultEmbeddingSpace, activeProfile, dims); err != nil {
+		return err
+	}
+	result, err := tx.Exec(ctx, `INSERT INTO media_embedding (media_id, space_id, generation, status, value, profile)
+SELECT id, $3, generation, 'ready', $4, $5 FROM media WHERE id=$1 AND generation=$2`,
+		mediaID, generation, DefaultEmbeddingSpace, hv, activeProfile)
 	if err != nil {
 		return err
 	}
-	if !usable {
-		return nil
+	if result.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+	if activeProfile != "" {
+		if err := markClassifierPoolDirtyTx(ctx, tx); err != nil {
+			return err
+		}
 	}
 	return markDirtyEmbeddingTagsTx(ctx, tx, mediaID, DefaultEmbeddingSpace, activeProfile)
 }
@@ -240,29 +298,41 @@ AND status IN ('queued', 'processing', 'retrying')`, mediaID, space, generation,
 }
 
 func CompleteEmbedding(ctx context.Context, pool *pgxpool.Pool, mediaID, generation, space string, value pgvector.Vector, profile ...string) error {
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return err
+	hv, dims, ok := toStoredHalfVector(value)
+	if !ok {
+		_ = RecordEmbeddingError(ctx, pool, mediaID, generation, space, "failed", ErrInvalidEmbedding)
+		return ErrInvalidEmbedding
 	}
-	defer tx.Rollback(ctx)
-	if err := LockMediaTx(ctx, tx, mediaID); err != nil {
-		return err
-	}
-	var usable bool
 	activeProfile := embeddingProfile(profile)
-	err = tx.QueryRow(ctx, `UPDATE media_embedding e SET status = 'ready', error = NULL, value = $4, profile = $5
-FROM media m WHERE e.media_id = m.id AND e.media_id = $1 AND e.space_id = $2
-AND e.generation = $3 AND m.generation = $3 AND m.status = 'ready' AND e.status IN ('queued', 'processing', 'retrying')
-RETURNING l2_norm(e.value)>0`, mediaID, space, generation, toStoredHalfVector(value), activeProfile).Scan(&usable)
-	if err != nil {
-		return err
-	}
-	if usable {
-		if err := markDirtyEmbeddingTagsTx(ctx, tx, mediaID, space, activeProfile); err != nil {
+	return WithTx(ctx, pool, func(tx pgx.Tx) error {
+		if err := LockMediaTx(ctx, tx, mediaID); err != nil {
 			return err
 		}
-	}
-	return tx.Commit(ctx)
+		if err := ensureEmbeddingProfileTx(ctx, tx, space, activeProfile, dims); err != nil {
+			return err
+		}
+		result, err := tx.Exec(ctx, `UPDATE media_embedding e SET status = 'ready', error = NULL, value = $4, profile = $5
+FROM media m WHERE e.media_id = m.id AND e.media_id = $1 AND e.space_id = $2
+AND e.generation = $3 AND m.generation = $3 AND m.status = 'ready' AND e.status IN ('queued', 'processing', 'retrying')`,
+			mediaID, space, generation, hv, activeProfile)
+		if err != nil {
+			return err
+		}
+		if result.RowsAffected() != 1 {
+			return pgx.ErrNoRows
+		}
+		if activeProfile != "" {
+			if space == DefaultEmbeddingSpace {
+				if err := markClassifierPoolDirtyTx(ctx, tx); err != nil {
+					return err
+				}
+			}
+			if err := markDirtyEmbeddingTagsTx(ctx, tx, mediaID, space, activeProfile); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func MediaExists(ctx context.Context, pool interface {
@@ -302,23 +372,21 @@ func GetMediaDetail(ctx context.Context, pool *pgxpool.Pool, id string) (Media, 
 
 func getMedia(ctx context.Context, pool *pgxpool.Pool, id string, readyOnly bool) (Media, error) {
 	var item Media
-	var dateNames, embeddingSpaces, embeddingStates []string
+	var dateNames []string
 	var dateValues []time.Time
-	var embeddingErrors []*string
 	err := pool.QueryRow(ctx, `SELECT m.id, m.original_name, m.generation, m.status, m.error,
- COALESCE(m.format, ''), COALESCE(m.width, 0), COALESCE(m.height, 0), m.duration, m.size, m.uploaded_at, m.vips_preview,
+ COALESCE(m.format, ''), COALESCE(m.width, 0), COALESCE(m.height, 0), m.duration, m.size, m.uploaded_at,
  COALESCE((SELECT jsonb_agg(jsonb_build_object('id', t.id, 'name', t.name, 'count',
    (SELECT count(*)::int FROM media_tag all_mt WHERE all_mt.tag_id=t.id)) ORDER BY t.name)
    FROM media_tag mt JOIN tag t ON t.id=mt.tag_id WHERE mt.media_id=m.id), '[]'::jsonb),
  ARRAY(SELECT name FROM media_date WHERE media_id=m.id ORDER BY name),
  ARRAY(SELECT value FROM media_date WHERE media_id=m.id ORDER BY name),
- ARRAY(SELECT space_id FROM media_embedding WHERE media_id=m.id ORDER BY space_id),
- ARRAY(SELECT status FROM media_embedding WHERE media_id=m.id ORDER BY space_id),
- ARRAY(SELECT error FROM media_embedding WHERE media_id=m.id ORDER BY space_id)
+ COALESCE((SELECT jsonb_agg(jsonb_build_object('space', space_id, 'status', status, 'error', error) ORDER BY space_id)
+   FROM media_embedding WHERE media_id=m.id), '[]'::jsonb)
 FROM media m WHERE m.id=$1 AND (NOT $2 OR m.status='ready')`, id, readyOnly).
 		Scan(&item.ID, &item.OriginalName, &item.Generation, &item.Status, &item.Error, &item.Format,
-			&item.Width, &item.Height, &item.Duration, &item.Size, &item.UploadedAt, &item.VipsPreview,
-			&item.Tags, &dateNames, &dateValues, &embeddingSpaces, &embeddingStates, &embeddingErrors)
+			&item.Width, &item.Height, &item.Duration, &item.Size, &item.UploadedAt,
+			&item.Tags, &dateNames, &dateValues, &item.Embeddings)
 	if err != nil {
 		return Media{}, err
 	}
@@ -326,17 +394,13 @@ FROM media m WHERE m.id=$1 AND (NOT $2 OR m.status='ready')`, id, readyOnly).
 	for i, name := range dateNames {
 		item.Dates[i] = DateValue{Name: name, Value: dateValues[i]}
 	}
-	item.Embeddings = make([]Embedding, len(embeddingSpaces))
-	for i, space := range embeddingSpaces {
-		item.Embeddings[i] = Embedding{Space: space, Status: embeddingStates[i], Error: embeddingErrors[i]}
-	}
 	return item, nil
 }
 
 func GetMediaEmbedTarget(ctx context.Context, pool *pgxpool.Pool, id string) (Media, error) {
 	var item Media
-	err := pool.QueryRow(ctx, `SELECT COALESCE(format,''), duration, vips_preview
-FROM media WHERE id=$1 AND status='ready'`, id).Scan(&item.Format, &item.Duration, &item.VipsPreview)
+	err := pool.QueryRow(ctx, `SELECT COALESCE(format,''), duration
+FROM media WHERE id=$1 AND status='ready'`, id).Scan(&item.Format, &item.Duration)
 	return item, err
 }
 
@@ -358,25 +422,18 @@ WHERE media_id = $1 AND space_id = $2 AND status = 'ready' AND value IS NOT NULL
 }
 
 func SetMediaTags(ctx context.Context, pool *pgxpool.Pool, mediaID string, names []string) error {
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	err = withDirtyMediaTagsTx(ctx, tx, mediaID, func() error {
-		exists, err := MediaExists(ctx, tx, mediaID)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			return pgx.ErrNoRows
-		}
-		return setMediaTagsTx(ctx, tx, mediaID, names)
+	return WithTx(ctx, pool, func(tx pgx.Tx) error {
+		return withDirtyMediaTagsTx(ctx, tx, mediaID, func() error {
+			exists, err := MediaExists(ctx, tx, mediaID)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return pgx.ErrNoRows
+			}
+			return setMediaTagsTx(ctx, tx, mediaID, names)
+		})
 	})
-	if err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
 }
 
 func scanTagIDs(rows pgx.Rows, dst map[string]int64) error {
@@ -478,28 +535,22 @@ WHERE n.media_id=$1 AND p.media_id=n.media_id AND p.tag_id=n.tag_id`, mediaID)
 }
 
 func SetMediaDates(ctx context.Context, pool *pgxpool.Pool, mediaID string, dates []DateValue) error {
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	// Ingestion holds this lock before updating media and inserting its default
-	// upload date. Acquire it first so an override cannot race that insertion or
-	// lock media_date before media and deadlock with ingestion.
-	if err := LockMediaTx(ctx, tx, mediaID); err != nil {
-		return err
-	}
-	exists, err := MediaExists(ctx, tx, mediaID)
-	if err != nil {
-		return err
-	}
-	if !exists {
-		return pgx.ErrNoRows
-	}
-	if err := setMediaDatesTx(ctx, tx, mediaID, dates); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return WithTx(ctx, pool, func(tx pgx.Tx) error {
+		// Ingestion holds this lock before updating media and inserting its default
+		// upload date. Acquire it first so an override cannot race that insertion or
+		// lock media_date before media and deadlock with ingestion.
+		if err := LockMediaTx(ctx, tx, mediaID); err != nil {
+			return err
+		}
+		exists, err := MediaExists(ctx, tx, mediaID)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return pgx.ErrNoRows
+		}
+		return setMediaDatesTx(ctx, tx, mediaID, dates)
+	})
 }
 
 func setMediaDatesTx(ctx context.Context, tx pgx.Tx, mediaID string, dates []DateValue) error {
@@ -544,14 +595,10 @@ func ListTags(ctx context.Context, pool *pgxpool.Pool, prefix string, limit int)
 	where := ""
 	if prefix != "" {
 		args = append(args, likeEscaper.Replace(prefix)+"%")
-		where = `WHERE t.name LIKE $1 ESCAPE '\'`
+		where = `WHERE t.name LIKE $1 ESCAPE '\' `
 	}
 	query := `SELECT t.id, t.name, count(mt.media_id)::int FROM tag t
-LEFT JOIN media_tag mt ON mt.tag_id = t.id ` + where + ` GROUP BY t.id, t.name`
-	if prefix != "" {
-		query += ` HAVING count(mt.media_id) > 0`
-	}
-	query += ` ORDER BY count(mt.media_id) DESC, t.name ASC`
+JOIN media_tag mt ON mt.tag_id = t.id ` + where + `GROUP BY t.id, t.name ORDER BY count(mt.media_id) DESC, t.name ASC`
 	if limit > 0 {
 		args = append(args, limit)
 		query += fmt.Sprintf(" LIMIT $%d", len(args))
@@ -584,7 +631,9 @@ func CreateHiddenTagFilter(ctx context.Context, pool *pgxpool.Pool, value string
 	return item, err
 }
 
-func ActiveHiddenTagFilter(ctx context.Context, pool *pgxpool.Pool) (HiddenTagFilter, error) {
+func ActiveHiddenTagFilter(ctx context.Context, pool interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}) (HiddenTagFilter, error) {
 	var item HiddenTagFilter
 	err := pool.QueryRow(ctx, `SELECT f.id, f.value, f.created_at FROM app_settings s
 JOIN hidden_tag_filter f ON f.id = s.active_hidden_filter_id WHERE s.singleton`).
@@ -592,7 +641,9 @@ JOIN hidden_tag_filter f ON f.id = s.active_hidden_filter_id WHERE s.singleton`)
 	return item, err
 }
 
-func ActiveHiddenTagFilterValue(ctx context.Context, pool *pgxpool.Pool) (string, error) {
+func ActiveHiddenTagFilterValue(ctx context.Context, pool interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}) (string, error) {
 	item, err := ActiveHiddenTagFilter(ctx, pool)
 	return item.Value, err
 }
@@ -607,31 +658,26 @@ WHERE singleton AND EXISTS (SELECT 1 FROM hidden_tag_filter WHERE id = $1)`, id)
 }
 
 func DeleteHiddenTagFilter(ctx context.Context, pool *pgxpool.Pool, id int64) error {
-	tx, err := pool.Begin(ctx)
-	if err != nil {
+	return WithTx(ctx, pool, func(tx pgx.Tx) error {
+		var value string
+		err := tx.QueryRow(ctx, `SELECT value FROM hidden_tag_filter WHERE id = $1`, id).Scan(&value)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if value == defaultHiddenFilter {
+			return ErrDefaultFilter
+		}
+		var defaultID int64
+		if err := tx.QueryRow(ctx, `SELECT id FROM hidden_tag_filter WHERE value = ''`).Scan(&defaultID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE app_settings SET active_hidden_filter_id = $1 WHERE active_hidden_filter_id = $2`, defaultID, id); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `DELETE FROM hidden_tag_filter WHERE id = $1`, id)
 		return err
-	}
-	defer tx.Rollback(ctx)
-	var value string
-	err = tx.QueryRow(ctx, `SELECT value FROM hidden_tag_filter WHERE id = $1`, id).Scan(&value)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if value == defaultHiddenFilter {
-		return ErrDefaultFilter
-	}
-	var defaultID int64
-	if err := tx.QueryRow(ctx, `SELECT id FROM hidden_tag_filter WHERE value = ''`).Scan(&defaultID); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE app_settings SET active_hidden_filter_id = $1 WHERE active_hidden_filter_id = $2`, defaultID, id); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `DELETE FROM hidden_tag_filter WHERE id = $1`, id); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	})
 }

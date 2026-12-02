@@ -30,19 +30,17 @@ Use `make dev-watch` to also rebuild and restart the Go backend when its source 
 Development dependencies are installed into a Docker volume and refreshed only when
 `package-lock.json` changes. Caddy remains the development proxy so request paths match production.
 
-## Clean-schema changes
+## Upgrading an existing installation
 
-This project intentionally has no legacy schema migrations. After pulling a schema redesign,
-recreate the local PostgreSQL volume before starting the application:
+The app upgrades schema v6 from `main` and schemas v12 and v13 to v14 on startup.
+Stop the old app and back up the PostgreSQL database and media volume before
+starting the new app with the same volumes. The upgrade retains collection
+metadata, tags, feedback, filters, and queued media work, and moves flat media
+files into shards. Rollback to `main` requires restoring both backups.
 
-```sh
-docker compose up -d db
-docker compose exec -T db psql -U booru -d booru -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public;"
-make dev
-```
-
-This deletes database metadata and tags but preserves the media and model-cache volumes.
-Use Settings → Regenerate after startup to rebuild media metadata from the originals.
+The v6 upgrade converts usable embeddings to half precision, keeps their
+profile IDs, and schedules classifier refits. If an old embedding has an
+invalid width or norm, **Settings → Repair media processing** can regenerate it.
 
 ## Prod source launch
 Run `make prod`
@@ -71,7 +69,10 @@ Media processing uses separate concurrency controls:
 | `DECODE_CONCURRENCY` | Shared FFmpeg preview / video extraction jobs | `1` |
 | `FFMPEG_THREADS` | Decoder threads per FFmpeg process (filter threads remain 1) | `1` |
 | `VIPS_CONCURRENCY` | libvips threads per image preparation operation | `1` |
-| `ONNX_INTRA_THREADS` | Threads per ONNX session | `(available CPUs - 1) / inference concurrency`, clamped to 1�3 |
+| `ONNX_INTRA_THREADS` | Threads per ONNX session | `(available CPUs - 1) / inference concurrency`, clamped to 1–3 |
+| `LISTEN_ADDR` | HTTP server bind address | `:8080` |
+| `MAX_UPLOAD_MIB` | Maximum request size in MiB for `POST /api/media` and `/api/media/import` | `2048` |
+| `VECTOR_SEARCH_CACHE` | Use an in-memory vector cache for similarity search and tag review | `false` |
 | `EMBEDDING_BATCH_SIZE` | Maximum shared image/video inference batch | `4` |
 | `EMBEDDING_BATCH_TARGET_MS` | Adaptive batch execution target, not a hard deadline | `150` |
 
@@ -84,6 +85,12 @@ batcher with a maximum 5 ms collection window. It starts at one frame, grows aft
 fast calls, and shrinks after calls exceed the target. Running ONNX calls are not
 interrupted, so a slow single frame can still exceed the target. Image preparation
 runs outside inference admission, bounded by embedding worker concurrency.
+
+Set `VECTOR_SEARCH_CACHE=true` to accelerate repeated similarity searches and tag
+review. The first query loads ready embeddings from PostgreSQL, and the cache
+keeps float32 vectors in the server process. Budget about 3 KiB per 768-dimensional
+embedding for vector data, plus space for IDs, indexes, and slice growth. The
+default uses PostgreSQL, which can be faster when a tag filter matches few items.
 
 Videos shorter than 60 seconds (or with unknown duration) use sequential sampling.
 Longer videos seek to individual sample timestamps instead of decoding through the

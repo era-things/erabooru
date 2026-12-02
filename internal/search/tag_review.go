@@ -26,7 +26,7 @@ func TagReviewProfile(ctx context.Context, tx pgx.Tx, tag, cursor string, profil
 		return "", err
 	}
 	if position.Profile != "" {
-		if !slices.Contains(profiles, position.Profile) {
+		if len(profiles) > 0 && !slices.Contains(profiles, position.Profile) {
 			return "", fmt.Errorf("%w: embedding profile changed", ErrInvalidCursor)
 		}
 		return position.Profile, nil
@@ -34,7 +34,7 @@ func TagReviewProfile(ctx context.Context, tx pgx.Tx, tag, cursor string, profil
 	if len(profiles) == 0 {
 		return "", nil
 	}
-	if len(profiles) == 1 || profiles[0] == profiles[1] {
+	if len(profiles) == 1 {
 		return profiles[0], nil
 	}
 	var selected string
@@ -47,8 +47,7 @@ ORDER BY s.positive_count DESC, (s.profile = $3) DESC LIMIT 1`, tag, profiles, p
 	return selected, err
 }
 
-// TagReviewMedia uses the same classifier and centroid fallback as tag recommendations.
-// Representatives use the positive centroid alone, so they show typical tagged items.
+// TagReviewMedia returns a page of representatives or suggestions.
 func TagReviewMedia(ctx context.Context, pool any, tag, profile, filter string, representatives bool, limit int, cursor string) ([]db.Media, string, error) {
 	if limit <= 0 {
 		return []db.Media{}, "", nil
@@ -57,132 +56,168 @@ func TagReviewMedia(ctx context.Context, pool any, tag, profile, filter string, 
 	if err != nil {
 		return nil, "", err
 	}
-
-	var (
-		items      []db.Media
-		nextCursor string
-	)
+	var items []db.Media
+	var next string
 	err = db.WithReadTx(ctx, pool, func(tx pgx.Tx) error {
-		queryVec, bias, tagID, requirePositive, ok, err := loadTagReviewModel(ctx, tx, tag, profile, representatives)
+		model, ok, err := db.LoadTagModelInput(ctx, tx, tag, profile)
 		if err != nil || !ok {
-			if err == nil && !ok {
-				items = []db.Media{}
-			}
+			items = []db.Media{}
 			return err
 		}
-
-		args := []any{queryVec, bias, profile, tagID}
-		conditions := []string{
-			"e.space_id = 'vision'",
-			"e.status = 'ready'",
-			"m.status = 'ready'",
-			"e.profile = $3",
-			"e.value IS NOT NULL",
-			"l2_norm(e.value) > 0",
-		}
-		join := ""
-		if representatives {
-			join = " JOIN media_tag mt ON mt.media_id = e.media_id AND mt.tag_id = $4"
-		} else {
-			conditions = append(conditions,
-				"NOT EXISTS (SELECT 1 FROM media_tag mt WHERE mt.media_id = m.id AND mt.tag_id = $4)",
-				"NOT EXISTS (SELECT 1 FROM media_negative_tag n WHERE n.media_id = m.id AND n.tag_id = $4)",
-			)
-		}
-		if requirePositive {
-			conditions = append(conditions, "(e.value <#> $1::halfvec) < 0")
-		}
-		where, filterArgs := WhereSQL(filter, len(args)+1)
-		args = append(args, filterArgs...)
-		if where != "" {
-			conditions = append(conditions, "("+where+")")
-		}
-		if position.ID != "" {
-			args = append(args, position.Distance, position.ID)
-			conditions = append(conditions, fmt.Sprintf("((e.value <#> $1::halfvec) - $2::float8, m.id) > ($%d, $%d)", len(args)-1, len(args)))
-		}
-		args = append(args, limit+1)
-		conditionSQL := strings.Join(conditions, " AND ")
-		limitPlaceholder := fmt.Sprintf("$%d", len(args))
-
-		// The bias-adjusted sort expression keeps cursor pages on an exact scan.
-		exactSQL := fmt.Sprintf(`SELECT m.id, m.generation, m.original_name, m.format, m.width, m.height,
-       ((e.value <#> $1::halfvec) - $2::float8) AS distance
-FROM media_embedding e
-JOIN media m ON m.id = e.media_id%s
-WHERE %s
-ORDER BY distance, m.id LIMIT %s`, join, conditionSQL, limitPlaceholder)
-		rows, err := tx.Query(ctx, exactSQL, args...)
-		if err != nil {
-			return fmt.Errorf("tag review: %w", err)
-		}
-		items, nextCursor, err = collectMediaPage(rows, limit, func(row pgx.Row, m *db.Media) (tagReviewCursor, error) {
-			position, err := scanTagReviewRow(row, m)
-			return tagReviewCursor{vectorCursor: position, Profile: profile}, err
-		})
-		if err != nil {
-			return fmt.Errorf("tag review: %w", err)
-		}
-		return nil
+		items, next, err = tagReviewSQL(ctx, tx, model, profile, filter, representatives, limit, position)
+		return err
 	})
+	return items, next, err
+}
+
+// TagReviewPage loads the model once and evaluates both sections in the
+// caller's repeatable-read transaction. A nil store uses PostgreSQL scoring.
+func (s *VectorStore) TagReviewPage(ctx context.Context, tx pgx.Tx, tag, profile, filter string, repLimit, sugLimit int, cursor string) (reps []db.Media, items []db.Media, next string, err error) {
+	position, err := decodeCursor[tagReviewCursor](cursor)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	model, ok, err := db.LoadTagModelInput(ctx, tx, tag, profile)
+	if err != nil || !ok {
+		return []db.Media{}, []db.Media{}, "", err
+	}
+
+	if s == nil {
+		reps = []db.Media{}
+		if cursor == "" && repLimit > 0 {
+			reps, _, err = tagReviewSQL(ctx, tx, model, profile, filter, true, repLimit, tagReviewCursor{})
+			if err != nil {
+				return nil, nil, "", err
+			}
+		}
+		items, next, err = tagReviewSQL(ctx, tx, model, profile, filter, false, sugLimit, position)
+		return reps, items, next, err
+	}
+
+	allowed, hasFilter, err := queryAllowedIDs(ctx, tx, filter)
+	if err != nil || (hasFilter && len(allowed) == 0) {
+		return []db.Media{}, []db.Media{}, "", err
+	}
+
+	positive, err := queryTagMediaIDs(ctx, tx, "SELECT media_id FROM media_tag WHERE tag_id=$1", model.TagID)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	excluded, err := queryTagMediaIDs(ctx, tx, "SELECT media_id FROM media_negative_tag WHERE tag_id=$1", model.TagID)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	repAllowed := make(map[string]struct{}, len(positive))
+	for id := range positive {
+		excluded[id] = struct{}{}
+		if _, keep := allowed[id]; !hasFilter || keep {
+			repAllowed[id] = struct{}{}
+		}
+	}
+
+	var repCandidates, sugCandidates []scoredCandidate
+	var hasMore bool
+	err = s.readSnapshot(ctx, tx, func(snapshot *VectorStore) {
+		if cursor == "" && repLimit > 0 && len(repAllowed) > 0 {
+			if rep, ok := tagmodel.BuildQueryVector(model, true); ok {
+				vec, bias := rep.Float32UnitScaled()
+				repCandidates, _ = snapshot.topCandidates(scoreOpts{
+					space: db.DefaultEmbeddingSpace, profiles: []string{profile},
+					query: pgvector.NewHalfVector(vec).Slice(), bias: bias,
+					allowed: repAllowed, limit: repLimit,
+				})
+			}
+		}
+		if sug, ok := tagmodel.BuildQueryVector(model, false); ok {
+			vec, bias := sug.Float32UnitScaled()
+			sugCandidates, hasMore = snapshot.topCandidates(scoreOpts{
+				space: db.DefaultEmbeddingSpace, profiles: []string{profile},
+				query: pgvector.NewHalfVector(vec).Slice(), bias: bias, requirePosDot: !sug.IsClassifier,
+				allowed: allowed, excluded: excluded, hasCursor: position.ID != "",
+				cursorDistance: position.Distance, cursorID: position.ID, limit: sugLimit,
+			})
+		}
+	})
+	if err != nil {
+		return nil, nil, "", err
+	}
+	hydrated, err := hydrateMediaByIDs(ctx, tx, append(repCandidates, sugCandidates...))
+	if err != nil {
+		return nil, nil, "", err
+	}
+	// The candidates are mutually exclusive and come from the hydration snapshot.
+	reps, items = hydrated[:len(repCandidates)], hydrated[len(repCandidates):]
+	if hasMore {
+		last := sugCandidates[len(sugCandidates)-1]
+		next = encodeCursor(tagReviewCursor{
+			vectorCursor: vectorCursor{Distance: last.distance, ID: last.id},
+			Profile:      profile,
+		})
+	}
+	return reps, items, next, nil
+}
+
+func tagReviewSQL(ctx context.Context, tx pgx.Tx, model tagmodel.TagInput, profile, filter string, representatives bool, limit int, position tagReviewCursor) ([]db.Media, string, error) {
+	q, ok := tagmodel.BuildQueryVector(model, representatives)
+	if !ok || limit <= 0 {
+		return []db.Media{}, "", nil
+	}
+	vec, bias := q.Float32UnitScaled()
+	args := []any{pgvector.NewHalfVector(vec), bias, profile, model.TagID, len(vec)}
+	const dot = "(CASE WHEN vector_dims(e.value) = $5 THEN e.value <#> $1::halfvec END)"
+	const distance = "(" + dot + " - $2::float8)"
+	conditions := []string{
+		"e.space_id = 'vision'", "e.status = 'ready'", "m.status = 'ready'",
+		"e.profile = $3", "vector_dims(e.value) = $5", "l2_norm(e.value) > 0",
+	}
+	if representatives {
+		conditions = append(conditions, "EXISTS (SELECT FROM media_tag mt WHERE mt.media_id=m.id AND mt.tag_id=$4)")
+	} else {
+		conditions = append(conditions,
+			"NOT EXISTS (SELECT FROM media_tag mt WHERE mt.media_id=m.id AND mt.tag_id=$4)",
+			"NOT EXISTS (SELECT FROM media_negative_tag n WHERE n.media_id=m.id AND n.tag_id=$4)",
+		)
+		if !q.IsClassifier {
+			conditions = append(conditions, dot+" < 0")
+		}
+	}
+	where, filterArgs := WhereSQL(filter, len(args)+1)
+	args = append(args, filterArgs...)
+	if where != "" {
+		conditions = append(conditions, "("+where+")")
+	}
+	if position.ID != "" {
+		args = append(args, position.Distance, position.ID)
+		conditions = append(conditions, fmt.Sprintf("(%s, m.id) > ($%d, $%d)", distance, len(args)-1, len(args)))
+	}
+	args = append(args, limit+1)
+	rows, err := tx.Query(ctx, fmt.Sprintf(`SELECT m.id, m.generation, m.original_name, m.format, m.width, m.height, m.duration, m.size, m.uploaded_at, %s AS distance
+FROM media_embedding e JOIN media m ON m.id=e.media_id
+WHERE %s ORDER BY distance, m.id LIMIT $%d`, distance, strings.Join(conditions, " AND "), len(args)), args...)
 	if err != nil {
 		return nil, "", err
 	}
-	return items, nextCursor, nil
+	return collectMediaPage(rows, limit, func(row pgx.Row, m *db.Media) (tagReviewCursor, error) {
+		cursor, err := scanSimilarRow(row, m)
+		return tagReviewCursor{vectorCursor: cursor, Profile: profile}, err
+	})
 }
 
-func loadTagReviewModel(ctx context.Context, tx pgx.Tx, tag, profile string, representatives bool) (queryVec pgvector.HalfVector, bias float64, tagID int64, requirePositive bool, ok bool, err error) {
-	var in tagmodel.TagInput
-	var (
-		posSum       *pgvector.Vector
-		negSum       *pgvector.Vector
-		weights      *pgvector.Vector
-		modelBias    *float64
-		modelVersion *int
-	)
-	err = tx.QueryRow(ctx, `SELECT s.tag_id, s.positive_count, s.positive_sum, s.negative_count, s.negative_sum,
-       c.weights, c.bias, c.model_version
-FROM tag t
-JOIN tag_statistics s ON s.tag_id = t.id
-LEFT JOIN tag_classifier c ON c.tag_id = s.tag_id AND c.space_id = s.space_id AND c.profile = s.profile
-WHERE t.name = $1 AND t.name <> 'tagme'
-  AND s.space_id = 'vision' AND s.profile = $2 AND s.profile <> ''
-  AND s.positive_count > 0`, tag, profile).Scan(
-		&tagID, &in.PositiveCount, &posSum, &in.NegativeCount, &negSum, &weights, &modelBias, &modelVersion,
-	)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return queryVec, 0, 0, false, false, nil
-	}
+func queryTagMediaIDs(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, sql string, tagID int64) (map[string]struct{}, error) {
+	rows, err := q.Query(ctx, sql, tagID)
 	if err != nil {
-		return queryVec, 0, 0, false, false, fmt.Errorf("tag review model: %w", err)
+		return nil, err
 	}
-	in.TagID = tagID
-	if posSum != nil {
-		in.PositiveSum = posSum.Slice()
+	defer rows.Close()
+	set := make(map[string]struct{})
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		set[id] = struct{}{}
 	}
-	if negSum != nil {
-		in.NegativeSum = negSum.Slice()
-	}
-	if weights != nil {
-		in.Weights = weights.Slice()
-	}
-	if modelBias != nil {
-		in.Bias = *modelBias
-	}
-	if modelVersion != nil {
-		in.ModelVersion = *modelVersion
-	}
-
-	qv, hasModel := tagmodel.BuildQueryVector(in, representatives)
-	if !hasModel {
-		return queryVec, 0, 0, false, false, nil
-	}
-	vec32, scaledBias := qv.Float32UnitScaled()
-	return pgvector.NewHalfVector(vec32), scaledBias, tagID, !representatives && !qv.IsClassifier, true, nil
-}
-
-func scanTagReviewRow(row pgx.Row, m *db.Media) (vectorCursor, error) {
-	var distance float64
-	err := row.Scan(&m.ID, &m.Generation, &m.OriginalName, &m.Format, &m.Width, &m.Height, &distance)
-	return vectorCursor{Distance: distance, ID: m.ID}, err
+	return set, rows.Err()
 }

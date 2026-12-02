@@ -51,7 +51,7 @@ func TestMediaImportLifecycle(t *testing.T) {
 	}
 	profile := embed.Profile{ID: "test-profile", Dimensions: 768}
 	router := gin.New()
-	router.POST("/api/media/import", importMediaHandler(pool, store, client, profile))
+	router.POST("/api/media/import", importMediaHandler(pool, store, client, func() embed.Profile { return profile }))
 	router.POST("/api/media", uploadMediaHandler(pool, store, client))
 	file, err := os.ReadFile("../integration/testdata/img1.png")
 	if err != nil {

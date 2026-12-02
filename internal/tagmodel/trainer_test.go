@@ -90,8 +90,8 @@ func TestDatasetReservoirKeepsRejectionsAndBoundsMemory(t *testing.T) {
 		t.Fatalf("unexpected counts: %v", d.Counts)
 	}
 	// Total stored rows must remain bounded while preserving all rejections and unlabeled rows.
-	if got := len(d.rows); got != memoryRows+2 {
-		t.Fatalf("len(d.rows) = %d, want %d", got, memoryRows+2)
+	if got := len(d.sources); got != memoryRows+2 {
+		t.Fatalf("len(d.sources) = %d, want %d", got, memoryRows+2)
 	}
 
 	params, err := d.Fit(context.Background(), nil)

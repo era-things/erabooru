@@ -25,8 +25,8 @@ func main() {
 	if err != nil {
 		log.Fatalf("init server: %v", err)
 	}
-	log.Println("Starting Gin server on :8080")
-	runErr := srv.Run(ctx, ":8080")
+	log.Printf("Starting Gin server on %s", cfg.ListenAddr)
+	runErr := srv.Run(ctx, cfg.ListenAddr)
 	if err := errors.Join(runErr, srv.Close()); err != nil {
 		log.Fatalf("server: %v", err)
 	}

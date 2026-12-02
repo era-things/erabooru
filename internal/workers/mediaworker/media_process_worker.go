@@ -18,7 +18,6 @@ import (
 
 	"era/booru/internal/config"
 	"era/booru/internal/db"
-	embed "era/booru/internal/embeddings"
 	"era/booru/internal/processing"
 	"era/booru/internal/queue"
 	"era/booru/internal/storage"
@@ -32,10 +31,11 @@ import (
 // ProcessWorker processes uploaded media objects.
 type ProcessWorker struct {
 	river.WorkerDefaults[queue.ProcessArgs]
-	Store   *storage.Store
-	DB      *pgxpool.Pool
-	Decode  processing.Limiter
-	TagSync tagworker.Notifier
+	Store         *storage.Store
+	DB            *pgxpool.Pool
+	Decode        processing.Limiter
+	TagSync       tagworker.Notifier
+	EmbedEnabled  bool
 }
 
 func (w *ProcessWorker) Work(ctx context.Context, job *river.Job[queue.ProcessArgs]) (retErr error) {
@@ -116,14 +116,14 @@ func prepareImagePreview(ctx context.Context, src, format string) (db.Media, []b
 	if format != "bmp" {
 		width, height, preview, err := processing.IngestImageWithVips(src, 512)
 		if err == nil {
-			item.Width, item.Height, item.VipsPreview = width, height, true
+			item.Width, item.Height = width, height
 			return item, preview, nil
 		}
 		if !errors.Is(err, processing.ErrVipsUnavailable) {
 			nativeErr = err
 		}
 	}
-	width, height, preview, err := ingestImageWithFFmpeg(ctx, src, format)
+	width, height, preview, err := ingestImageWithFFmpeg(ctx, src)
 	if err != nil {
 		return db.Media{}, nil, errors.Join(nativeErr, err)
 	}
@@ -210,9 +210,10 @@ func ebmlVInt(data []byte) (uint64, int) {
 func (w *ProcessWorker) processVideo(ctx context.Context, key, generation string, header []byte) (db.Media, error) {
 	src := w.Store.OriginalPath(key)
 
-	probeOut, err := exec.CommandContext(ctx, "ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", "-show_format", src).Output()
+	probeOut, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-select_streams", "v:0",
+		"-print_format", "json", "-show_streams", "-show_format", src).Output()
 	if err != nil {
-		return db.Media{}, err
+		return db.Media{}, decodeCommandError(ctx, "ffprobe video", err)
 	}
 	var probe struct {
 		Streams []struct {
@@ -268,59 +269,51 @@ func (w *ProcessWorker) processVideo(ctx context.Context, key, generation string
 }
 
 func (w *ProcessWorker) completeIngestion(ctx context.Context, item db.Media) (bool, error) {
-	tx, err := w.DB.Begin(ctx)
-	if err != nil {
-		return false, err
+	handedOff := false
+	err := db.WithTx(ctx, w.DB, func(tx pgx.Tx) error {
+		if err := db.LockMediaTx(ctx, tx, item.ID); err != nil {
+			return err
+		}
+		if err := db.CompleteIngestionTx(ctx, tx, item); err != nil {
+			return err
+		}
+		if w.EmbedEnabled {
+			space := db.DefaultEmbeddingSpace
+			queued, err := db.QueueEmbeddingTx(ctx, tx, item.ID, item.Generation, space)
+			if err != nil || !queued {
+				return err
+			}
+			client := river.ClientFromContext[pgx.Tx](ctx)
+			if client == nil {
+				return river.ErrNotFound
+			}
+			if err := queue.EnqueueTx(ctx, client, tx, queue.EmbedArgs{Key: item.ID, Generation: item.Generation, Space: space, Timings: *processing.Timings(ctx)}); err != nil {
+				return err
+			}
+			handedOff = true
+		}
+		return nil
+	})
+	if err == nil && handedOff && w.TagSync != nil {
+		w.TagSync.NotifySync()
 	}
-	defer tx.Rollback(ctx)
-	if err := db.LockMediaTx(ctx, tx, item.ID); err != nil {
-		return false, err
-	}
-	if err := db.CompleteIngestionTx(ctx, tx, item); err != nil {
-		return false, err
-	}
-	if embed.Available() {
-		space := db.DefaultEmbeddingSpace
-		queued, err := db.QueueEmbeddingTx(ctx, tx, item.ID, item.Generation, space)
-		if err != nil {
-			return false, err
-		}
-		if !queued {
-			return false, tx.Commit(ctx)
-		}
-		client := river.ClientFromContext[pgx.Tx](ctx)
-		if client == nil {
-			return false, river.ErrNotFound
-		}
-		if err := queue.EnqueueTx(ctx, client, tx, queue.EmbedArgs{Key: item.ID, Generation: item.Generation, Space: space, Timings: *processing.Timings(ctx)}); err != nil {
-			return false, err
-		}
-		err = tx.Commit(ctx)
-		if err == nil && w.TagSync != nil {
-			w.TagSync.NotifySync()
-		}
-		return err == nil, err
-	}
-	return false, tx.Commit(ctx)
+	return err == nil && handedOff, err
 }
 
 func (w *ProcessWorker) installPreview(ctx context.Context, key, generation string, preview []byte) error {
-	tx, err := w.DB.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(context.WithoutCancel(ctx))
-	if err := db.LockMediaTx(ctx, tx, key); err != nil {
-		return err
-	}
-	current, status, err := db.MediaLifecycle(ctx, tx, key)
-	if err != nil || current != generation || status != "processing" {
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	return db.WithTx(ctx, w.DB, func(tx pgx.Tx) error {
+		if err := db.LockMediaTx(ctx, tx, key); err != nil {
 			return err
 		}
-		return river.JobCancel(fmt.Errorf("stale preview generation for %s", key))
-	}
-	return w.Store.PutPreview(ctx, key, bytes.NewReader(preview))
+		current, status, err := db.MediaLifecycle(ctx, tx, key)
+		if err != nil || current != generation || status != "processing" {
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			return river.JobCancel(fmt.Errorf("stale preview generation for %s", key))
+		}
+		return w.Store.PutPreview(ctx, key, bytes.NewReader(preview))
+	})
 }
 
 func (w *ProcessWorker) generatePreview(ctx context.Context, key, generation string, generate func() ([]byte, error)) error {

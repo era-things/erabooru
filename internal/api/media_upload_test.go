@@ -132,3 +132,24 @@ func TestUploadAcceptsGenericContentTypeForKnownMediaExtension(t *testing.T) {
 		}
 	}
 }
+
+func TestUploadEnforcesMaxBytesLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store, err := storage.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := gin.New()
+	r.POST("/api/media", uploadMediaHandlerWith(nil, store, nil, nil, 64))
+
+	payload := bytes.Repeat([]byte("a"), 256)
+	response := httptest.NewRecorder()
+	r.ServeHTTP(response, mediaUploadRequest(t, "big.png", "image/png", payload, false))
+	if response.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized upload, got %d: %s", response.Code, response.Body)
+	}
+	count := 0
+	if err := store.WalkOriginals(t.Context(), func(string) error { count++; return nil }); err != nil || count != 0 {
+		t.Fatalf("oversized upload left originals: %d %v", count, err)
+	}
+}

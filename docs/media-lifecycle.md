@@ -28,8 +28,8 @@ publication holds that lock.
 Repair ignores staging files. Worker completions and errors also check the media
 generation and reject changes to terminal states.
 
-Schema version 3 upgrades version 2 in place, adding retry states and deletion
-markers. No database reset is needed for this upgrade. Interrupted processes can
+`internal/db/schema.sql` defines schema version 14. Databases on version 6
+(`main`), 12, or 13 upgrade on startup. Interrupted processes can
 leave application status behind River's final job state; the repair action
 recovers rows once no active River job remains.
 
@@ -53,7 +53,7 @@ enabled embedding model are ready, and 503 while they are unavailable.
 
 ## Verification
 
-`go test ./...` runs unit tests. `make integration-test` starts a disposable
+`go test ./cmd/... ./internal/...` runs unit tests. `make integration-test` starts a disposable
 pgvector PostgreSQL container with Docker, runs the Go suite, and stops the
 container. The suite needs FFmpeg and ffprobe on `PATH`. On systems with
 PowerShell 7, use `make integration-test POWERSHELL=pwsh`.

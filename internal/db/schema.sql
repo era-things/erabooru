@@ -12,7 +12,6 @@ CREATE TABLE IF NOT EXISTS media (
 	width integer CHECK (width > 0),
 	height integer CHECK (height > 0),
 	duration integer CHECK (duration >= 0),
-	vips_preview boolean NOT NULL DEFAULT false,
 	size bigint NOT NULL CHECK (size >= 0),
 	uploaded_at timestamptz NOT NULL DEFAULT now(),
 	original_name text NOT NULL DEFAULT ''
@@ -20,6 +19,8 @@ CREATE TABLE IF NOT EXISTS media (
 
 CREATE INDEX IF NOT EXISTS media_ready_uploaded_idx
 	ON media (uploaded_at DESC, id DESC) WHERE status = 'ready';
+CREATE INDEX IF NOT EXISTS media_unready_idx
+	ON media (id) WHERE status <> 'ready';
 
 -- Retained after cleanup so repair cannot resurrect intentionally deleted files.
 CREATE TABLE IF NOT EXISTS deleted_media (
@@ -27,6 +28,10 @@ CREATE TABLE IF NOT EXISTS deleted_media (
 	generation text NOT NULL,
 	cleaned_at timestamptz
 );
+CREATE INDEX IF NOT EXISTS deleted_media_uncleaned_idx
+	ON deleted_media (id) WHERE cleaned_at IS NULL;
+CREATE INDEX IF NOT EXISTS deleted_media_cleaned_idx
+	ON deleted_media (cleaned_at DESC NULLS LAST);
 
 CREATE TABLE IF NOT EXISTS tag (
 	id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -58,12 +63,17 @@ CREATE TABLE IF NOT EXISTS media_date (
 
 CREATE TABLE IF NOT EXISTS embedding_space (
 	id text PRIMARY KEY,
-	model text NOT NULL,
-	dimensions integer NOT NULL CHECK (dimensions > 0),
 	distance text NOT NULL CHECK (distance IN ('cosine', 'inner_product', 'l2'))
 );
-INSERT INTO embedding_space (id, model, dimensions, distance)
-VALUES ('vision', 'siglip2-base', 768, 'inner_product') ON CONFLICT (id) DO NOTHING;
+INSERT INTO embedding_space (id, distance)
+VALUES ('vision', 'inner_product') ON CONFLICT (id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS embedding_profile (
+	space_id text NOT NULL REFERENCES embedding_space(id),
+	profile text NOT NULL CHECK (profile <> ''),
+	dimensions integer NOT NULL CHECK (dimensions > 0),
+	PRIMARY KEY (space_id, profile)
+);
 
 CREATE TABLE IF NOT EXISTS media_embedding (
 	media_id text NOT NULL REFERENCES media(id) ON DELETE CASCADE,
@@ -78,34 +88,49 @@ CREATE TABLE IF NOT EXISTS media_embedding (
 CREATE INDEX IF NOT EXISTS media_embedding_sample
 	ON media_embedding(space_id, profile, media_id)
 	WHERE status = 'ready' AND value IS NOT NULL;
+CREATE INDEX IF NOT EXISTS media_embedding_legacy_ready_idx
+	ON media_embedding(space_id)
+	WHERE profile = '' AND status = 'ready';
 
-CREATE TABLE IF NOT EXISTS embedding_profile (
-	space_id text NOT NULL REFERENCES embedding_space(id),
-	profile text NOT NULL CHECK (profile <> ''),
-	dimensions integer NOT NULL CHECK (dimensions > 0),
-	PRIMARY KEY (space_id, profile)
+-- Coalesce each key to its latest change. MVCC keeps the row version visible to
+-- older snapshots, and no global counter is shared by embedding writers.
+CREATE TABLE IF NOT EXISTS embedding_change (
+	media_id text NOT NULL,
+	space_id text,
+	xid xid8 NOT NULL DEFAULT pg_current_xact_id(),
+	UNIQUE NULLS NOT DISTINCT (media_id, space_id)
 );
+CREATE INDEX IF NOT EXISTS embedding_change_xid ON embedding_change(xid);
 
-CREATE OR REPLACE FUNCTION enforce_embedding_profile_dimensions() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE expected integer;
+CREATE OR REPLACE FUNCTION record_embedding_change() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-	IF NEW.profile = '' OR NEW.value IS NULL THEN
-		RETURN NEW;
+	IF TG_OP = 'DELETE' THEN
+		IF OLD.status = 'ready' THEN
+			INSERT INTO embedding_change (media_id, space_id) VALUES (OLD.media_id, OLD.space_id)
+			ON CONFLICT (media_id, space_id) DO UPDATE SET xid = EXCLUDED.xid;
+		END IF;
+	ELSIF NEW.status = 'ready' OR (TG_OP = 'UPDATE' AND OLD.status = 'ready') THEN
+		INSERT INTO embedding_change (media_id, space_id) VALUES (NEW.media_id, NEW.space_id)
+		ON CONFLICT (media_id, space_id) DO UPDATE SET xid = EXCLUDED.xid;
 	END IF;
-	INSERT INTO embedding_profile (space_id, profile, dimensions)
-	VALUES (NEW.space_id, NEW.profile, vector_dims(NEW.value))
-	ON CONFLICT (space_id, profile) DO NOTHING;
-	SELECT dimensions INTO expected FROM embedding_profile
-	WHERE space_id = NEW.space_id AND profile = NEW.profile;
-	IF expected <> vector_dims(NEW.value) THEN
-		RAISE EXCEPTION 'embedding profile % requires % dimensions, got %', NEW.profile, expected, vector_dims(NEW.value)
-			USING ERRCODE = 'check_violation';
-	END IF;
-	RETURN NEW;
+	RETURN NULL;
 END $$;
-CREATE OR REPLACE TRIGGER media_embedding_profile_dimensions
-	BEFORE INSERT OR UPDATE OF status, value, profile ON media_embedding
-	FOR EACH ROW EXECUTE FUNCTION enforce_embedding_profile_dimensions();
+CREATE OR REPLACE TRIGGER media_embedding_change
+	AFTER INSERT OR DELETE OR UPDATE OF status, value, profile ON media_embedding
+	FOR EACH ROW EXECUTE FUNCTION record_embedding_change();
+
+CREATE OR REPLACE FUNCTION record_media_readiness_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF (OLD.status = 'ready') IS DISTINCT FROM (NEW.status = 'ready') THEN
+		-- NULL marks all spaces, including an embedding published concurrently.
+		INSERT INTO embedding_change (media_id, space_id) VALUES (NEW.id, NULL)
+		ON CONFLICT (media_id, space_id) DO UPDATE SET xid = EXCLUDED.xid;
+	END IF;
+	RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER media_readiness_change
+	AFTER UPDATE OF status ON media
+	FOR EACH ROW EXECUTE FUNCTION record_media_readiness_change();
 
 CREATE TABLE IF NOT EXISTS hidden_tag_filter (
 	id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -135,7 +160,8 @@ CREATE TABLE IF NOT EXISTS tag_statistics_state (
 	rebuilt_at timestamptz,
 	classifier_rebuild_id bigint,
 	classifier_rebuilt_at timestamptz,
-	pool_refreshed_at timestamptz NOT NULL DEFAULT now()
+	pool_refreshed_at timestamptz NOT NULL DEFAULT now(),
+	pool_dirty boolean NOT NULL DEFAULT false
 );
 INSERT INTO tag_statistics_state (singleton) VALUES (true) ON CONFLICT DO NOTHING;
 
@@ -167,11 +193,6 @@ CREATE TABLE IF NOT EXISTS tag_classifier (
 );
 CREATE INDEX IF NOT EXISTS tag_classifier_due ON tag_classifier(due_at) WHERE processed < revision;
 
--- Coalesce ready-vector changes even for media whose only tag is tagme.
-CREATE TABLE IF NOT EXISTS classifier_pool_dirty (
-	singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton)
-);
-
 CREATE TABLE IF NOT EXISTS dirty_tag_statistics (
 	tag_id bigint NOT NULL REFERENCES tag(id) ON DELETE CASCADE,
 	space_id text NOT NULL REFERENCES embedding_space(id),
@@ -179,16 +200,3 @@ CREATE TABLE IF NOT EXISTS dirty_tag_statistics (
 	revision bigint NOT NULL DEFAULT 1,
 	PRIMARY KEY (tag_id, space_id, profile)
 );
-
-CREATE OR REPLACE FUNCTION mark_classifier_pool_dirty() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-	IF TG_OP <> 'INSERT' AND OLD.space_id = 'vision' AND OLD.status = 'ready' AND OLD.profile <> '' THEN
-		INSERT INTO classifier_pool_dirty DEFAULT VALUES ON CONFLICT DO NOTHING;
-	ELSIF TG_OP <> 'DELETE' AND NEW.space_id = 'vision' AND NEW.status = 'ready' AND NEW.profile <> '' THEN
-		INSERT INTO classifier_pool_dirty DEFAULT VALUES ON CONFLICT DO NOTHING;
-	END IF;
-	RETURN NULL;
-END $$;
-CREATE OR REPLACE TRIGGER classifier_pool_changed
-	AFTER INSERT OR DELETE OR UPDATE OF status, value, profile ON media_embedding
-	FOR EACH ROW EXECUTE FUNCTION mark_classifier_pool_dirty();

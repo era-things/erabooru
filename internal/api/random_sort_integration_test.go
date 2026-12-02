@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"crypto/md5"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +9,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
-	"sort"
 	"testing"
 	"time"
 
@@ -57,19 +55,26 @@ func TestRandomMediaSorting(t *testing.T) {
 		}
 		return out
 	}
+	expectedReady := slices.Clone(ids[:8])
+	slices.Sort(expectedReady)
 	var firstOrder []string
+	var orders [][]string
 	for _, seed := range []string{"alpha", "bravo", "any-length-seed"} {
-		want := slices.Clone(ids[:8])
-		sort.Slice(want, func(i, j int) bool {
-			return fmt.Sprintf("%x", md5.Sum([]byte(seed+":"+want[i]))) < fmt.Sprintf("%x", md5.Sum([]byte(seed+":"+want[j])))
-		})
 		items, next, err := search.RandomMedia(ctx, pool, tag, seed, 60, "")
-		if err != nil || next != "" || !slices.Equal(mediaIDs(items), want) {
-			t.Fatalf("seed=%s items=%v next=%q err=%v", seed, mediaIDs(items), next, err)
+		want := mediaIDs(items)
+		sortedWant := slices.Clone(want)
+		slices.Sort(sortedWant)
+		if err != nil || next != "" || !slices.Equal(sortedWant, expectedReady) {
+			t.Fatalf("seed=%s items=%v next=%q err=%v", seed, want, next, err)
+		}
+		again, next2, err := search.RandomMedia(ctx, pool, tag, seed, 60, "")
+		if err != nil || next2 != "" || !slices.Equal(mediaIDs(again), want) {
+			t.Fatalf("seed=%s non-deterministic: %v vs %v (err=%v)", seed, mediaIDs(again), want, err)
 		}
 		if seed == "alpha" {
 			firstOrder = want
 		}
+		orders = append(orders, want)
 		var pages []string
 		cursor := ""
 		for range 4 {
@@ -86,6 +91,9 @@ func TestRandomMediaSorting(t *testing.T) {
 			t.Fatalf("pagination repeated or skipped media: %v, want %v", pages, want)
 		}
 	}
+	if slices.Equal(orders[0], orders[1]) && slices.Equal(orders[0], orders[2]) {
+		t.Fatalf("expected distinct random seeds to reorder items: %v", orders)
+	}
 	items, _, err := search.RandomMedia(ctx, pool, tag+" format=webm", "alpha", 60, "")
 	if err != nil || len(items) != 0 {
 		t.Fatalf("filter ignored: %+v, err=%v", items, err)
@@ -98,7 +106,7 @@ func TestRandomMediaSorting(t *testing.T) {
 		t.Fatalf("cross-seed cursor accepted: %v", err)
 	}
 	r := gin.New()
-	r.GET("/api/media/previews", listPreviewsHandler(pool, nil, nil))
+	r.GET("/api/media/previews", listPreviewsHandler(pool, nil, nil, nil, nil, nil))
 	request := func(query string, wantStatus int) *httptest.ResponseRecorder {
 		t.Helper()
 		res := httptest.NewRecorder()

@@ -2,7 +2,6 @@ package db
 
 import (
 	"context"
-	_ "embed"
 	"errors"
 	"slices"
 
@@ -34,18 +33,12 @@ func ensureTagStatisticsInitialized(ctx context.Context, pool *pgxpool.Pool) err
 // RebuildTagStatistics replaces derived data atomically. Concurrent source
 // edits retain their dirty markers for a later sync.
 func RebuildTagStatistics(ctx context.Context, pool *pgxpool.Pool) error {
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	if err := rebuildTagStatisticsTx(ctx, tx); err != nil {
-		return err
-	}
-	if err := bumpTagScorerRevisionTx(ctx, tx); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return WithTx(ctx, pool, func(tx pgx.Tx) error {
+		if err := rebuildTagStatisticsTx(ctx, tx); err != nil {
+			return err
+		}
+		return bumpTagScorerRevisionTx(ctx, tx)
+	})
 }
 
 func rebuildTagStatisticsTx(ctx context.Context, tx pgx.Tx) error {
@@ -69,15 +62,12 @@ SELECT x.tag_id, e.space_id,
  count(*) FILTER (WHERE NOT x.positive) AS negative_count, e.profile
 FROM examples x JOIN tag t ON t.id=x.tag_id
 JOIN media_embedding e ON e.media_id=x.media_id AND e.status='ready' AND e.value IS NOT NULL
-WHERE t.name <> 'tagme' AND e.profile <> '' AND l2_norm(e.value) > 0
+WHERE t.name <> 'tagme' AND e.profile <> ''
 GROUP BY x.tag_id, e.space_id, e.profile;
 DELETE FROM tag_statistics;
 INSERT INTO tag_statistics SELECT * FROM rebuilt_tag_statistics;
 UPDATE tag_statistics_state SET initialized=true, rebuilt_at=now();`)
-	if err != nil {
-		return err
-	}
-	return nil
+	return err
 }
 
 type tagStatisticsKey struct {
@@ -101,7 +91,7 @@ func mediaTagExamplesTx(ctx context.Context, tx pgx.Tx, mediaIDs []string) (map[
 SELECT x.media_id, x.tag_id, e.space_id, e.profile, x.positive
 FROM examples x JOIN tag t ON t.id=x.tag_id
 JOIN media_embedding e ON e.media_id=x.media_id
-WHERE t.name<>'tagme' AND e.profile<>'' AND e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0`, mediaIDs)
+WHERE t.name<>'tagme' AND e.profile<>'' AND e.status='ready' AND e.value IS NOT NULL`, mediaIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -208,29 +198,23 @@ func SyncDirtyTagStatistics(ctx context.Context, pool *pgxpool.Pool) (int, error
 }
 
 func syncDirtyTagBatch(ctx context.Context, pool *pgxpool.Pool, limit int) (int, error) {
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsWorkerLock); err != nil {
-		return 0, err
-	}
-	var pending bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM dirty_tag_statistics)`).Scan(&pending); err != nil || !pending {
-		return 0, err
-	}
-	if err := computeDirtyTagBatch(ctx, tx, limit); err != nil {
-		return 0, err
-	}
-	synced, err := publishDirtyTagBatch(ctx, tx)
-	if err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return 0, err
-	}
-	return synced, nil
+	var synced int
+	err := WithTx(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsWorkerLock); err != nil {
+			return err
+		}
+		var pending bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM dirty_tag_statistics)`).Scan(&pending); err != nil || !pending {
+			return err
+		}
+		if err := computeDirtyTagBatch(ctx, tx, limit); err != nil {
+			return err
+		}
+		var err error
+		synced, err = publishDirtyTagBatch(ctx, tx)
+		return err
+	})
+	return synced, err
 }
 
 // Capture versions and source rows in the same statement snapshot. Writers can
@@ -257,7 +241,7 @@ computed AS (
   count(*) FILTER (WHERE NOT x.positive) AS negative_count
  FROM examples x
  JOIN media_embedding e USING (media_id, space_id, profile)
- WHERE e.profile<>'' AND e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0
+ WHERE e.profile<>'' AND e.status='ready' AND e.value IS NOT NULL
  GROUP BY x.tag_id, x.space_id, x.profile
 )
 SELECT d.tag_id, d.space_id, d.profile, d.revision,
@@ -363,21 +347,18 @@ func SetTagFeedbackBatch(ctx context.Context, pool *pgxpool.Pool, mediaIDs []str
 	ids := slices.Clone(mediaIDs)
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback(context.WithoutCancel(ctx))
-	if err := LockMediaBatchTx(ctx, tx, ids); err != nil {
-		return nil, err
-	}
-	var tagID int64
-	if err := tx.QueryRow(ctx, `SELECT id FROM tag WHERE name=$1`, name).Scan(&tagID); err != nil {
-		return nil, err
-	}
-	// Each action writes to a given link table at most once. RETURNING supplies
-	// the actual changes for both the client and the statistics queue.
-	rows, err := tx.Query(ctx, `WITH targets AS (
+	var results []TagFeedbackResult
+	err := WithTx(ctx, pool, func(tx pgx.Tx) error {
+		if err := LockMediaBatchTx(ctx, tx, ids); err != nil {
+			return err
+		}
+		var tagID int64
+		if err := tx.QueryRow(ctx, `SELECT id FROM tag WHERE name=$1`, name).Scan(&tagID); err != nil {
+			return err
+		}
+		// Each action writes to a given link table at most once. RETURNING supplies
+		// the actual changes for both the client and the statistics queue.
+		rows, err := tx.Query(ctx, `WITH targets AS (
  SELECT id FROM media WHERE id=ANY($1)
 ), accepted AS (
  INSERT INTO media_tag (media_id,tag_id) SELECT id,$2 FROM targets WHERE $3='accept'
@@ -396,7 +377,7 @@ func SetTagFeedbackBatch(ctx context.Context, pool *pgxpool.Pool, mediaIDs []str
  UNION SELECT media_id FROM rejected UNION SELECT media_id FROM cleared
 ), dirty AS (`+insertDirtyTagStatistics+`
  SELECT DISTINCT $2::bigint, e.space_id, e.profile FROM changed JOIN media_embedding e USING (media_id)
- WHERE e.profile<>'' AND e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0
+ WHERE e.profile<>'' AND e.status='ready' AND e.value IS NOT NULL
  ORDER BY e.space_id, e.profile`+updateDirtyTagStatistics+`
 )
 SELECT requested.id, t.id IS NOT NULL, a.media_id IS NOT NULL, u.media_id IS NOT NULL
@@ -405,17 +386,13 @@ LEFT JOIN targets t ON t.id=requested.id
 LEFT JOIN accepted a ON a.media_id=requested.id
 LEFT JOIN untagged u ON u.media_id=requested.id
 ORDER BY requested.position`, ids, tagID, action)
-	if err != nil {
-		return nil, err
-	}
-	results, err := pgx.CollectRows(rows, pgx.RowToStructByPos[TagFeedbackResult])
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
-	}
-	return results, nil
+		if err != nil {
+			return err
+		}
+		results, err = pgx.CollectRows(rows, pgx.RowToStructByPos[TagFeedbackResult])
+		return err
+	})
+	return results, err
 }
 
 type RecommendedTag struct {

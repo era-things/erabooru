@@ -22,7 +22,10 @@ func TestNormalizeVectorAndStoredHalfVector(t *testing.T) {
 		t.Fatalf("unexpected normalized vector: %v", unit)
 	}
 
-	half := toStoredHalfVector(pgvector.NewVector([]float32{3, 4, 0}))
+	half, dims, ok := toStoredHalfVector(pgvector.NewVector([]float32{3, 4, 0}))
+	if !ok || dims != 3 {
+		t.Fatalf("expected valid 3D half vector, ok=%v dims=%d", ok, dims)
+	}
 	if got := half.Slice(); math.Abs(float64(got[0])-0.6) > 1e-3 || math.Abs(float64(got[1])-0.8) > 1e-3 {
 		t.Fatalf("unexpected half vector: %v", got)
 	}
@@ -40,6 +43,9 @@ func TestNormalizeVectorAndStoredHalfVector(t *testing.T) {
 			if v != 0 {
 				t.Fatalf("expected zeroed output for invalid input %v, got %v", bad, out)
 			}
+		}
+		if _, _, ok := toStoredHalfVector(pgvector.NewVector(bad)); ok {
+			t.Fatalf("expected invalid stored half vector for %v", bad)
 		}
 	}
 }

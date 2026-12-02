@@ -94,9 +94,9 @@ func TestTagLearningEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := gin.New()
-	RegisterTagLearningRoutes(r, pool, client, tagRunner, nil)
+	RegisterTagLearningRoutes(r, pool, client, tagRunner, nil, nil)
 	r.GET("/api/media/ingestion", mediaIngestionHandler(pool))
-	r.GET("/api/tags/review", tagReviewHandler(pool, func() []string { return []string{"new-preview-profile", profile} }))
+	r.GET("/api/tags/review", tagReviewHandler(pool, search.NewVectorStore(), func() []string { return []string{"new-preview-profile", profile} }))
 	request := func(method, path, body string, want int) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))

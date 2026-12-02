@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
+	import { useIntersectionObserver } from 'runed';
 	import Masonry from './media_grid/Masonry.svelte';
 	import type { MediaPreviewItem, MediaGridState } from '#lib/types/media.ts';
 	import { PAGE_SIZE } from '#lib/constants.ts';
@@ -31,6 +32,17 @@
 
 	const queryKey = $derived(JSON.stringify([query, pageSize, vectorQuery, seed]));
 	let loadedKey = '';
+	let loadMoreTrigger = $state<HTMLDivElement | null>(null);
+
+	useIntersectionObserver(
+		() => loadMoreTrigger,
+		(entries) => {
+			if (entries.some((entry) => entry.isIntersecting) && nextCursor && !loading && !error) {
+				void load(true);
+			}
+		},
+		{ rootMargin: '400px' }
+	);
 
 	export function captureState(): MediaGridState | null {
 		return media.length ? { key: loadedKey, media: $state.snapshot(media), nextCursor } : null;
@@ -72,7 +84,7 @@
 {/if}
 
 {#if nextCursor || error}
-	<div class="my-4 flex justify-center">
+	<div bind:this={loadMoreTrigger} class="my-4 flex justify-center">
 		<button
 			type="button"
 			class="rounded border px-4 py-2"

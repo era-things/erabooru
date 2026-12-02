@@ -34,7 +34,7 @@ func SimilarMediaByVector(ctx context.Context, pool *pgxpool.Pool, vectorName st
 		"me.space_id = $2",
 		"me.status = 'ready'",
 		"m.status = 'ready'",
-		"me.value IS NOT NULL",
+		"me.value IS NOT NULL", "l2_norm(me.value) > 0",
 		"vector_dims(me.value) = $3",
 	}
 	if len(profiles) > 0 {
@@ -73,4 +73,59 @@ func scanSimilarRow(row pgx.Row, item *db.Media) (vectorCursor, error) {
 	var distance float64
 	err := row.Scan(&item.ID, &item.Generation, &item.OriginalName, &item.Format, &item.Width, &item.Height, &item.Duration, &item.Size, &item.UploadedAt, &distance)
 	return vectorCursor{Distance: distance, ID: item.ID}, err
+}
+
+func (s *VectorStore) SimilarMedia(ctx context.Context, pool *pgxpool.Pool, vectorName string, query []float32, profiles []string, limit int, cursor, excludeID, filterExpr string) ([]db.Media, string, error) {
+	if limit <= 0 || len(query) == 0 {
+		return []db.Media{}, "", nil
+	}
+	if vectorName == "" {
+		vectorName = db.DefaultEmbeddingSpace
+	}
+	position, err := decodeCursor[vectorCursor](cursor)
+	if err != nil {
+		return nil, "", err
+	}
+	norm, queryNorm := db.NormalizeVector(query)
+	if queryNorm == 0 {
+		return []db.Media{}, "", nil
+	}
+
+	items := []db.Media{}
+	next := ""
+	err = db.WithReadTx(ctx, pool, func(tx pgx.Tx) error {
+		allowed, hasFilter, err := queryAllowedIDs(ctx, tx, filterExpr)
+		if err != nil || (hasFilter && len(allowed) == 0) {
+			return err
+		}
+		var candidates []scoredCandidate
+		var hasMore bool
+		query := pgvector.NewHalfVector(norm).Slice()
+		err = s.readSnapshot(ctx, tx, func(snapshot *VectorStore) {
+			candidates, hasMore = snapshot.topCandidates(scoreOpts{
+				space:          vectorName,
+				profiles:       profiles,
+				query:          query,
+				excludeID:      excludeID,
+				allowed:        allowed,
+				hasCursor:      position.ID != "",
+				cursorDistance: position.Distance,
+				cursorID:       position.ID,
+				limit:          limit,
+			})
+		})
+		if err != nil {
+			return err
+		}
+		items, err = hydrateMediaByIDs(ctx, tx, candidates)
+		if err != nil {
+			return err
+		}
+		if hasMore {
+			last := candidates[len(candidates)-1]
+			next = encodeCursor(vectorCursor{Distance: last.distance, ID: last.id})
+		}
+		return nil
+	})
+	return items, next, err
 }

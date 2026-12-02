@@ -30,6 +30,16 @@ func NewClient(ctx context.Context, pool *pgxpool.Pool, workers *river.Workers, 
 	if _, err := migrator.Migrate(ctx, rivermigrate.DirectionUp, nil); err != nil {
 		return nil, err
 	}
+	if _, err := pool.Exec(ctx, `CREATE INDEX IF NOT EXISTS river_job_active_media_key_idx
+		ON river_job (kind, (args->>'key'))
+		WHERE state IN ('available', 'pending', 'running', 'retryable', 'scheduled');
+		-- The tag runner now reads the fit revisions directly. Retire only the
+		-- old periodic trigger jobs, leaving the durable work and job history intact.
+		UPDATE river_job SET state = 'cancelled', finalized_at = now()
+		WHERE kind = 'fit_tag_classifiers'
+		  AND state IN ('available', 'pending', 'running', 'retryable', 'scheduled')`); err != nil {
+		return nil, err
+	}
 	return river.NewClient(riverpgxv5.New(pool), (&river.Config{
 		Queues: map[string]river.QueueConfig{
 			"process":     {MaxWorkers: ingestConcurrency},

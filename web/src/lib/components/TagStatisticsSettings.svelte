@@ -1,34 +1,32 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onMount } from 'svelte';
 	import { fetchTagStatisticsStatus, rebuildTagStatistics } from '#lib/api.ts';
 	import type { TagStatisticsStatus } from '#lib/api.ts';
 	import { createPoller } from '#lib/utils/polling.svelte.ts';
+	import { createRequest } from '#lib/utils/request.svelte.ts';
 
 	const activeStates = new Set(['available', 'pending', 'running', 'retryable', 'scheduled']);
 
 	let status = $state<TagStatisticsStatus | null>(null);
-	let starting = $state(false);
 	let legacyProfile = $state('');
-	let error = $state('');
+	let pollError = $state('');
+	const rebuildRequest = createRequest<void>();
 	const active = $derived(status !== null && activeStates.has(status.state));
-	let destroyed = false;
-	let rebuildController: AbortController | undefined;
-
-	onDestroy(() => {
-		destroyed = true;
-		rebuildController?.abort();
-	});
+	const starting = $derived(rebuildRequest.loading);
+	const error = $derived(
+		pollError || (rebuildRequest.error ? 'Could not start the rebuild. Please try again.' : '')
+	);
 
 	const poller = createPoller<TagStatisticsStatus>({
 		intervalMs: 1500,
 		poll: fetchTagStatisticsStatus,
 		onData: (result) => {
 			status = result;
-			error = '';
+			pollError = '';
 			return activeStates.has(result.state);
 		},
 		onError: () => {
-			error = 'Could not check rebuild status.';
+			pollError = 'Could not check rebuild status.';
 		}
 	});
 
@@ -36,25 +34,17 @@
 		void poller.start();
 	});
 
-	async function rebuild() {
-		if (starting || active || destroyed) return;
-		starting = true;
-		error = '';
-		const controller = new AbortController();
-		rebuildController = controller;
-		try {
-			await rebuildTagStatistics(legacyProfile, controller.signal);
-			if (destroyed || controller.signal.aborted) return;
-			legacyProfile = '';
-			void poller.start();
-		} catch {
-			if (!destroyed && !controller.signal.aborted) {
-				error = 'Could not start the rebuild. Please try again.';
+	function rebuild() {
+		if (starting || active) return;
+		pollError = '';
+		const selectedLegacy = legacyProfile;
+		void rebuildRequest.run(
+			(signal) => rebuildTagStatistics(selectedLegacy, signal),
+			() => {
+				legacyProfile = '';
+				void poller.start();
 			}
-		} finally {
-			if (rebuildController === controller) rebuildController = undefined;
-			if (!destroyed) starting = false;
-		}
+		);
 	}
 </script>
 
@@ -99,12 +89,10 @@
 			<p class="text-red-700">Rebuild did not complete. You can try again.</p>
 		{:else if status?.rebuilt_at}
 			<p>
-				{status.tags} tags available. Last rebuilt {new Date(status.rebuilt_at).toLocaleString()}.
+				Last rebuilt {new Date(status.rebuilt_at).toLocaleString()} ({status.tags}
+				{status.tags === 1 ? 'tag' : 'tags'}).
 			</p>
 		{/if}
+		{#if error}<p class="text-red-700" role="alert">{error}</p>{/if}
 	</div>
-	{#if error}<p role="alert" class="text-sm text-red-700">{error}</p>
-		<button class="text-sm underline" onclick={() => void poller.start()}>
-			Refresh status
-		</button>{/if}
 </section>

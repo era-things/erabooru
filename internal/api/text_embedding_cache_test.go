@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"era/booru/internal/processing"
 )
@@ -77,5 +80,46 @@ func TestTextEmbeddingCacheDoesNotStoreErrors(t *testing.T) {
 	vec, err := cache.resolve(ctx, nil, "sunset")
 	if err != nil || !slices.Equal(vec, []float32{1, 2}) {
 		t.Fatalf("expected retry after failure to succeed, got vec=%v err=%v", vec, err)
+	}
+}
+
+func TestTextEmbeddingCacheSingleflightDeduplicatesConcurrentRequests(t *testing.T) {
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var closeOnce sync.Once
+	cache := newTextEmbeddingCache(8, func() string { return "p1" }, func(query string) ([]float32, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		return []float32{3, 4, float32(len(query))}, nil
+	})
+	const callers = 6
+	results := make([][]float32, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			results[idx], errs[idx] = cache.resolve(ctx, nil, "  ocean  ")
+		}(i)
+	}
+	<-started
+	// Give the other callers a moment to join the in-flight call.
+	time.Sleep(15 * time.Millisecond)
+	closeOnce.Do(func() { close(release) })
+	wg.Wait()
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected 1 singleflight inference call, got %d", got)
+	}
+	for i := range callers {
+		if errs[i] != nil || !slices.Equal(results[i], []float32{3, 4, 5}) {
+			t.Fatalf("caller %d got vec=%v err=%v", i, results[i], errs[i])
+		}
 	}
 }

@@ -19,6 +19,7 @@ import (
 	embed "era/booru/internal/embeddings"
 	"era/booru/internal/processing"
 	"era/booru/internal/queue"
+	"era/booru/internal/search"
 	"era/booru/internal/storage"
 	embedworker "era/booru/internal/workers/embedworker"
 	mediaworker "era/booru/internal/workers/mediaworker"
@@ -34,6 +35,7 @@ type Server struct {
 	Cfg       *config.Config
 	Queue     *river.Client[pgx.Tx]
 	DBPool    *pgxpool.Pool
+	Engine    *embed.Engine
 	cancel    context.CancelFunc
 	batcher   *processing.FrameBatcher
 	tagRunner *tagworker.Runner
@@ -44,6 +46,7 @@ type Server struct {
 
 // New constructs a Server and starts its background media processor.
 func New(ctx context.Context, cfg *config.Config) (*Server, error) {
+	processing.ConfigureThreads(cfg.VipsConcurrency, cfg.FFmpegThreads)
 	store, err := storage.New(cfg.MediaRoot)
 	if err != nil {
 		return nil, err
@@ -67,18 +70,36 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 			pool.Close()
 		}
 	}()
+	engine := embed.NewEngine(cfg.OnnxIntraThreads)
+	var vectorStore *search.VectorStore
+	if cfg.VectorSearchCache {
+		vectorStore = search.NewVectorStore()
+	}
+	filterCache := api.NewHiddenFilterCache()
 	tagScorer := db.NewTagScorer(pool)
-	tagRunner = tagworker.NewRunner(pool, tagworker.WithScorer(tagScorer, func() []string { return embed.ActiveProfile().CompatibleIDs() }))
+	tagRunner = tagworker.NewRunner(pool, tagworker.WithScorer(tagScorer, func() []string {
+		if id := engine.ActiveProfile().ID; id != "" {
+			return []string{id}
+		}
+		return nil
+	}))
 	workers := river.NewWorkers()
-	river.AddWorker(workers, &tagworker.RebuildWorker{DB: pool, Runner: tagRunner})
+	river.AddWorker(workers, &tagworker.RebuildWorker{
+		DB:     pool,
+		Runner: tagRunner,
+		ActiveProfile: func() (string, int) {
+			p := engine.ActiveProfile()
+			return p.ID, p.Dimensions
+		},
+	})
 	river.AddWorker(workers, &mediaworker.CleanupWorker{Store: store, DB: pool})
-	river.AddWorker(workers, &mediaworker.RepairWorker{Store: store, DB: pool, TagSync: tagRunner})
+	river.AddWorker(workers, &mediaworker.RepairWorker{Store: store, DB: pool, TagSync: tagRunner, EmbedEnabled: engine.Available()})
 	inference := processing.NewInferenceLimiter(cfg.InferenceConcurrency)
 	decode := processing.NewLimiter(cfg.DecodeConcurrency)
-	river.AddWorker(workers, &mediaworker.ProcessWorker{Store: store, DB: pool, Decode: decode, TagSync: tagRunner})
-	if embed.Available() {
-		batcher = processing.NewFrameBatcher(workCtx, inference, cfg.EmbeddingBatchSize, time.Duration(cfg.EmbeddingBatchTargetMS)*time.Millisecond, embed.NormalizeVisionFrame, embed.VisionEmbeddingsNormalized)
-		river.AddWorker(workers, &embedworker.ImageEmbedWorker{Store: store, DB: pool, Batcher: batcher, Decode: decode, TagSync: tagRunner})
+	river.AddWorker(workers, &mediaworker.ProcessWorker{Store: store, DB: pool, Decode: decode, TagSync: tagRunner, EmbedEnabled: engine.Available()})
+	if engine.Available() {
+		batcher = processing.NewFrameBatcher(workCtx, inference, cfg.EmbeddingBatchSize, time.Duration(cfg.EmbeddingBatchTargetMS)*time.Millisecond, engine.NormalizeVisionFrame, engine.VisionEmbeddingsNormalized)
+		river.AddWorker(workers, &embedworker.ImageEmbedWorker{Store: store, DB: pool, Engine: engine, Batcher: batcher, Decode: decode, TagSync: tagRunner})
 	}
 
 	riverClient, err := queue.NewClient(ctx, pool, workers, cfg.IngestConcurrency, cfg.EmbeddingConcurrency)
@@ -97,7 +118,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		c.Header("Cache-Control", "no-store")
 		ctx, cancel := context.WithTimeout(c.Request.Context(), time.Second)
 		defer cancel()
-		if !embed.Ready() || pool.Ping(ctx) != nil {
+		if !engine.Ready() || pool.Ping(ctx) != nil {
 			c.Status(http.StatusServiceUnavailable)
 			return
 		}
@@ -108,11 +129,11 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	r.GET("/ready", ready)
 	r.HEAD("/ready", ready)
 	r.GET("/api/stats", api.MediaStatsHandler(pool))
-	api.RegisterMediaRoutes(r, pool, store, riverClient, inference, tagRunner, cfg.DevMode)
-	api.RegisterTagRoutes(r, pool)
+	api.RegisterMediaRoutes(r, pool, store, riverClient, engine, vectorStore, inference, tagRunner, filterCache, cfg.MaxUploadBytes, cfg.DevMode)
+	api.RegisterTagRoutes(r, pool, engine, vectorStore)
 	api.RegisterAdminRoutes(r, pool, riverClient, tagRunner, cfg.MetadataImport)
-	api.RegisterSettingsRoutes(r, pool)
-	api.RegisterTagLearningRoutes(r, pool, riverClient, tagRunner, tagScorer)
+	api.RegisterSettingsRoutes(r, pool, filterCache)
+	api.RegisterTagLearningRoutes(r, pool, riverClient, tagRunner, tagScorer, engine)
 	api.RegisterStaticRoutes(r, cfg.DevMode)
 
 	s := &Server{
@@ -121,6 +142,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		Cfg:       cfg,
 		Queue:     riverClient,
 		DBPool:    pool,
+		Engine:    engine,
 		cancel:    cancel,
 		batcher:   batcher,
 		tagRunner: tagRunner,
@@ -139,7 +161,11 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 }
 
 func (s *Server) serve(ctx context.Context, listener net.Listener) error {
-	httpServer := &http.Server{Handler: s.Router, ReadHeaderTimeout: 10 * time.Second}
+	httpServer := &http.Server{
+		Handler:           s.Router,
+		ReadHeaderTimeout: config.ReadHeaderTimeout,
+		IdleTimeout:       config.IdleTimeout,
+	}
 	served := make(chan error, 1)
 	go func() {
 		served <- httpServer.Serve(listener)
@@ -147,14 +173,18 @@ func (s *Server) serve(ctx context.Context, listener net.Listener) error {
 
 	runCtx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
-	if embed.Available() {
+	if s.Engine != nil && s.Engine.Available() {
 		initialized := make(chan struct{})
 		s.modelDone = initialized
+		var modelCfg config.ModelConfig
+		if s.Cfg != nil {
+			modelCfg = s.Cfg.Model
+		}
 		go func() {
 			defer close(initialized)
 			modelCtx, cancel := context.WithTimeout(runCtx, 15*time.Minute)
 			defer cancel()
-			if err := embed.Initialize(modelCtx); err != nil && runCtx.Err() == nil {
+			if err := s.Engine.Initialize(modelCtx, modelCfg); err != nil && runCtx.Err() == nil {
 				stop(fmt.Errorf("initialize embeddings: %w", err))
 			}
 		}()
@@ -207,7 +237,9 @@ func (s *Server) Close() error {
 		}
 		if s.modelDone != nil {
 			<-s.modelDone
-			s.closeErr = errors.Join(s.closeErr, embed.Close())
+			if s.Engine != nil {
+				s.closeErr = errors.Join(s.closeErr, s.Engine.Close())
+			}
 		}
 		s.DBPool.Close()
 	})

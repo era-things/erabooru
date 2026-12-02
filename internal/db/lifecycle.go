@@ -47,6 +47,13 @@ func IsDeletedTx(ctx context.Context, tx pgx.Tx, id string) (bool, error) {
 func MarkDeletedTx(ctx context.Context, tx pgx.Tx, id string) (string, error) {
 	var generation string
 	err := withDirtyMediaTagsTx(ctx, tx, id, func() error {
+		var hadReadyPoolVector bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(
+ SELECT 1 FROM media_embedding
+ WHERE media_id=$1 AND space_id=$2 AND status='ready' AND profile<>''
+)`, id, DefaultEmbeddingSpace).Scan(&hadReadyPoolVector); err != nil {
+			return err
+		}
 		err := tx.QueryRow(ctx, `INSERT INTO deleted_media (id, generation)
 SELECT id, generation FROM media WHERE id=$1
 ON CONFLICT (id) DO UPDATE SET generation=EXCLUDED.generation, cleaned_at=NULL
@@ -57,8 +64,13 @@ RETURNING generation`, id).Scan(&generation)
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `DELETE FROM media WHERE id=$1`, id)
-		return err
+		if _, err := tx.Exec(ctx, `DELETE FROM media WHERE id=$1`, id); err != nil {
+			return err
+		}
+		if hadReadyPoolVector {
+			return markClassifierPoolDirtyTx(ctx, tx)
+		}
+		return nil
 	})
 	return generation, err
 }

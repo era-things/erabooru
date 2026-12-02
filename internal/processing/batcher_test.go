@@ -76,6 +76,57 @@ func TestBatcherCancellationBehindSearch(t *testing.T) {
 	b.Wait()
 }
 
+func TestBatcherDrainsQueuedFramesAfterLimiterAcquire(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	limiter := NewInferenceLimiter(1)
+	release, err := limiter.Acquire(ctx, InteractiveInference)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batches []int
+	b := NewFrameBatcher(ctx, limiter, 4, time.Second, byteToTensor, func(frames [][]float32) ([][]float32, error) {
+		batches = append(batches, len(frames))
+		out := make([][]float32, len(frames))
+		for i, frame := range frames {
+			out[i] = []float32{frame[0]}
+		}
+		return out, nil
+	})
+	done1 := make(chan error, 1)
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := b.Embed(ctx, [][]byte{{1}})
+		done1 <- err
+	}()
+	// Wait briefly so frame {1} enters limiter wait, then queue {2} while blocked.
+	time.Sleep(15 * time.Millisecond)
+	go func() {
+		_, err := b.Embed(ctx, [][]byte{{2}, {3}})
+		done2 <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+	release()
+
+	for _, ch := range []chan error{done1, done2} {
+		if err := <-ch; err != nil {
+			t.Fatal(err)
+		}
+	}
+	cancel()
+	b.Wait()
+
+	// Note: FrameBatcher starts at limit=1, so the first acquire can take 1 frame then ramp to 2;
+	// either 2 batches [1, 2] or fewer total batches confirms no stall or lost frames.
+	totalFrames := 0
+	for _, n := range batches {
+		totalFrames += n
+	}
+	if totalFrames != 3 || len(batches) > 2 {
+		t.Fatalf("unexpected batches=%v (totalFrames=%d)", batches, totalFrames)
+	}
+}
+
 func TestBatcherShrinksSlowBatchesAndReportsInvalidOutput(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

@@ -30,6 +30,49 @@ func tagTestPool(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
+func TestLegacyProfileRebuildLockOrder(t *testing.T) {
+	pool := tagTestPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var wasDirty bool
+	if err := pool.QueryRow(ctx, "SELECT pool_dirty FROM tag_statistics_state").Scan(&wasDirty); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "UPDATE tag_statistics_state SET pool_dirty=false"); err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Exec(context.WithoutCancel(ctx), "UPDATE tag_statistics_state SET pool_dirty=$1", wasDirty)
+	writer, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback(context.WithoutCancel(ctx))
+	if err := LockMediaTx(ctx, writer, "legacy-rebuild-test"); err != nil {
+		t.Fatal(err)
+	}
+
+	id := time.Now().UnixNano()
+	rebuild := make(chan error, 1)
+	go func() { rebuild <- BeginClassifierRebuild(ctx, pool, id, fmt.Sprintf("legacy-test-%d", id), 768) }()
+	for {
+		var waiting bool
+		err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_locks
+WHERE locktype='advisory' AND classid=0 AND objid=$1::oid AND NOT granted)`, legacyProfileLock).Scan(&waiting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	writerErr := markClassifierPoolDirtyTx(ctx, writer)
+	_ = writer.Rollback(context.WithoutCancel(ctx))
+	if rebuildErr := <-rebuild; writerErr != nil || rebuildErr != nil {
+		t.Fatalf("concurrent writer: %v, classifier rebuild: %v", writerErr, rebuildErr)
+	}
+}
+
 func tagTestVector(x, y float32) pgvector.Vector {
 	v := make([]float32, 768)
 	v[0] = x

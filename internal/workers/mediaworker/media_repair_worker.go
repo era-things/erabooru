@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"era/booru/internal/db"
-	embed "era/booru/internal/embeddings"
 	"era/booru/internal/queue"
 	"era/booru/internal/storage"
 	"era/booru/internal/workers/tagworker"
@@ -20,9 +19,10 @@ import (
 
 type RepairWorker struct {
 	river.WorkerDefaults[queue.RepairMediaArgs]
-	Store   *storage.Store
-	DB      *pgxpool.Pool
-	TagSync tagworker.Notifier
+	Store        *storage.Store
+	DB           *pgxpool.Pool
+	TagSync      tagworker.Notifier
+	EmbedEnabled bool
 }
 
 type RepairResult struct {
@@ -102,7 +102,7 @@ UNION ALL
 SELECT d.id, true, d.cleaned_at IS NULL AND j.id IS NULL
 FROM deleted_media d LEFT JOIN active j
  ON j.kind='cleanup_media' AND j.id=d.id AND j.generation=d.generation
-`, embed.Available(), db.DefaultEmbeddingSpace)
+`, w.EmbedEnabled, db.DefaultEmbeddingSpace)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -172,7 +172,7 @@ func (w *RepairWorker) repairMedia(ctx context.Context, tx pgx.Tx, id string) (r
 		return nil, err
 	}
 	if status == "ready" {
-		if !embed.Available() {
+		if !w.EmbedEnabled {
 			return nil, nil
 		}
 		job := queue.EmbedArgs{Key: id, Generation: generation, Space: db.DefaultEmbeddingSpace}

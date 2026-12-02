@@ -19,21 +19,21 @@ type incomingFile struct {
 	lease *flock.Flock
 }
 
-func (s *Store) createIncoming(ctx context.Context, pattern string) (*incomingFile, error) {
-	var temp *incomingFile
-	err := withStorageLock(ctx, filepath.Join(s.incoming, ".sweep.lock"), func() error {
-		file, err := os.CreateTemp(s.incoming, pattern)
-		if err != nil {
-			return err
-		}
-		temp = &incomingFile{File: file, lease: flock.New(file.Name() + incomingLeaseSuffix)}
-		return temp.lease.Lock()
-	})
-	if err != nil {
-		if temp != nil {
-			temp.discard()
-		}
+func (s *Store) createIncoming(ctx context.Context, pattern string, leased bool) (*incomingFile, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	file, err := os.CreateTemp(s.incoming, pattern)
+	if err != nil {
+		return nil, err
+	}
+	temp := &incomingFile{File: file}
+	if leased {
+		temp.lease = flock.New(file.Name() + incomingLeaseSuffix)
+		if err := temp.lease.Lock(); err != nil {
+			temp.discard()
+			return nil, err
+		}
 	}
 	return temp, nil
 }
@@ -41,8 +41,10 @@ func (s *Store) createIncoming(ctx context.Context, pattern string) (*incomingFi
 func (f *incomingFile) discard() {
 	_ = f.Close()
 	_ = os.Remove(f.Name())
-	_ = f.lease.Close()
-	_ = os.Remove(f.lease.Path())
+	if f.lease != nil {
+		_ = f.lease.Close()
+		_ = os.Remove(f.lease.Path())
+	}
 }
 
 func (s *Store) SweepIncoming(ctx context.Context, maxAge time.Duration) error {

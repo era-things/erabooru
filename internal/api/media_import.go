@@ -27,8 +27,12 @@ type importedEmbedding struct {
 
 var errEmbeddingProfile = errors.New("embedding profile does not match the server; fetch /api/embeddings/profile")
 
-func embeddingProfileHandler(profile embed.Profile) gin.HandlerFunc {
+func embeddingProfileHandler(profileFn func() embed.Profile) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		var profile embed.Profile
+		if profileFn != nil {
+			profile = profileFn()
+		}
 		if profile.ID == "" {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "embeddings are unavailable"})
 			return
@@ -107,14 +111,21 @@ func readImportMetadata(reader *multipart.Reader, profile embed.Profile) ([]floa
 	return vector, part, contentType, originalName, nil
 }
 
-func importMediaHandler(pool *pgxpool.Pool, store *storage.Store, client *river.Client[pgx.Tx], profile embed.Profile) gin.HandlerFunc {
-	return importMediaHandlerWith(pool, store, client, profile, nil)
+func importMediaHandler(pool *pgxpool.Pool, store *storage.Store, client *river.Client[pgx.Tx], profile func() embed.Profile) gin.HandlerFunc {
+	return importMediaHandlerWith(pool, store, client, profile, nil, 0)
 }
 
-func importMediaHandlerWith(pool *pgxpool.Pool, store *storage.Store, client *river.Client[pgx.Tx], profile embed.Profile, notifier tagworker.Notifier) gin.HandlerFunc {
+func importMediaHandlerWith(pool *pgxpool.Pool, store *storage.Store, client *river.Client[pgx.Tx], profileFn func() embed.Profile, notifier tagworker.Notifier, maxUploadBytes int64) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		var profile embed.Profile
+		if profileFn != nil {
+			profile = profileFn()
+		}
 		if profile.ID == "" {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "embeddings are unavailable"})
+			return
+		}
+		if !applyMaxBodyBytes(c, maxUploadBytes) {
 			return
 		}
 		reader, err := c.Request.MultipartReader()
@@ -125,7 +136,9 @@ func importMediaHandlerWith(pool *pgxpool.Pool, store *storage.Store, client *ri
 		vector, file, contentType, originalName, err := readImportMetadata(reader, profile)
 		if err != nil {
 			status := http.StatusUnprocessableEntity
-			if errors.Is(err, errEmbeddingProfile) {
+			if isRequestTooLarge(err) {
+				status = http.StatusRequestEntityTooLarge
+			} else if errors.Is(err, errEmbeddingProfile) {
 				status = http.StatusConflict
 			}
 			c.JSON(status, gin.H{"error": err.Error()})
@@ -133,14 +146,26 @@ func importMediaHandlerWith(pool *pgxpool.Pool, store *storage.Store, client *ri
 		}
 		staged, err := store.StageOriginal(c.Request.Context(), file)
 		if err != nil {
+			if isRequestTooLarge(err) {
+				c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "upload exceeds size limit"})
+				return
+			}
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to store media"})
 			return
 		}
 		defer staged.Close()
 		if _, err := reader.NextPart(); err != io.EOF {
+			if isRequestTooLarge(err) {
+				c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "upload exceeds size limit"})
+				return
+			}
 			c.JSON(http.StatusBadRequest, gin.H{"error": "expected exactly embedding and file parts"})
 			return
 		}
-		completeMediaUpload(c, pool, store, client, notifier, staged, contentType, originalName, vector, profile.ID)
+		completeMediaUpload(c, pool, store, queueClientOrNil(client), notifier, staged, contentType, originalName, vector, profile.ID)
 	}
+}
+
+func queueClientOrNil(client *river.Client[pgx.Tx]) *river.Client[pgx.Tx] {
+	return client
 }

@@ -21,6 +21,11 @@ func embeddingProfile(profile []string) string {
 	return ""
 }
 
+func markClassifierPoolDirtyTx(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `UPDATE tag_statistics_state SET pool_dirty = true WHERE singleton AND NOT pool_dirty`)
+	return err
+}
+
 // Seed new models and refresh the contrast pool at most once every six hours.
 // A manual rebuild also captures its target revisions in this transaction.
 func scheduleClassifiers(ctx context.Context, tx pgx.Tx, rebuild bool) error {
@@ -38,76 +43,58 @@ func scheduleClassifiers(ctx context.Context, tx pgx.Tx, rebuild bool) error {
 }
 
 func RefreshClassifierPool(ctx context.Context, pool *pgxpool.Pool) error {
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	var due bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM classifier_pool_dirty) AND pool_refreshed_at <= now()-interval '6 hours' FROM tag_statistics_state`).Scan(&due); err != nil || !due {
-		return err
-	}
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsWorkerLock); err != nil {
-		return err
-	}
-	res, err := tx.Exec(ctx, `UPDATE tag_statistics_state SET pool_refreshed_at=now()
- WHERE pool_refreshed_at <= now()-interval '6 hours'`)
-	if err != nil || res.RowsAffected() == 0 {
-		return err
-	}
-	if _, err = tx.Exec(ctx, `DELETE FROM classifier_pool_dirty`); err != nil {
-		return err
-	}
-	if err = scheduleClassifiers(ctx, tx, false); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return WithTx(ctx, pool, func(tx pgx.Tx) error {
+		var due bool
+		if err := tx.QueryRow(ctx, `SELECT pool_dirty AND pool_refreshed_at <= now()-interval '6 hours' FROM tag_statistics_state`).Scan(&due); err != nil || !due {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsWorkerLock); err != nil {
+			return err
+		}
+		res, err := tx.Exec(ctx, `UPDATE tag_statistics_state SET pool_refreshed_at=now(), pool_dirty=false
+ WHERE singleton AND pool_dirty AND pool_refreshed_at <= now()-interval '6 hours'`)
+		if err != nil || res.RowsAffected() == 0 {
+			return err
+		}
+		return scheduleClassifiers(ctx, tx, false)
+	})
 }
 
 func BeginClassifierRebuild(ctx context.Context, pool *pgxpool.Pool, id int64, legacyProfile string, legacyDims int) error {
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	// Serialize the rebuild with incremental statistics publication.
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsWorkerLock); err != nil {
-		return err
-	}
-	var started bool
-	if err = tx.QueryRow(ctx, `SELECT classifier_rebuild_id IS NOT DISTINCT FROM $1 FROM tag_statistics_state FOR UPDATE`, id).Scan(&started); err != nil || started {
-		return err
-	}
-	if legacyProfile != "" {
-		if err = adoptLegacyProfileTx(ctx, tx, legacyProfile, legacyDims); err != nil {
+	return WithTx(ctx, pool, func(tx pgx.Tx) error {
+		// Serialize the rebuild with incremental statistics publication.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsWorkerLock); err != nil {
 			return err
 		}
-	}
-	if err = rebuildTagStatisticsTx(ctx, tx); err != nil {
-		return err
-	}
-	if _, err = tx.Exec(ctx, `DELETE FROM classifier_pool_dirty`); err != nil {
-		return err
-	}
-	if err = scheduleClassifiers(ctx, tx, true); err != nil {
-		return err
-	}
-	if _, err = tx.Exec(ctx, `UPDATE tag_statistics_state SET classifier_rebuild_id=$1,pool_refreshed_at=now()`, id); err != nil {
-		return err
-	}
-	// Publish the scorer revision after all statistics and classifier locks are acquired.
-	if err = bumpTagScorerRevisionTx(ctx, tx); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+		if legacyProfile != "" {
+			// Embedding writers hold a shared legacy lock before updating the state row.
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, legacyProfileLock); err != nil {
+				return err
+			}
+		}
+		var started bool
+		if err := tx.QueryRow(ctx, `SELECT classifier_rebuild_id IS NOT DISTINCT FROM $1 FROM tag_statistics_state FOR UPDATE`, id).Scan(&started); err != nil || started {
+			return err
+		}
+		if legacyProfile != "" {
+			if err := adoptLegacyProfileTx(ctx, tx, legacyProfile, legacyDims); err != nil {
+				return err
+			}
+		}
+		if err := rebuildTagStatisticsTx(ctx, tx); err != nil {
+			return err
+		}
+		if err := scheduleClassifiers(ctx, tx, true); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE tag_statistics_state SET classifier_rebuild_id=$1,pool_refreshed_at=now(),pool_dirty=false`, id); err != nil {
+			return err
+		}
+		return bumpTagScorerRevisionTx(ctx, tx)
+	})
 }
 
 func adoptLegacyProfileTx(ctx context.Context, tx pgx.Tx, legacyProfile string, legacyDims int) error {
-	// Serialize profile changes with tag edits so each dirty marker points
-	// to the profile the edit actually changed.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, legacyProfileLock); err != nil {
-		return err
-	}
 	expectedDims, err := resolveProfileDimensionsTx(ctx, tx, legacyProfile, legacyDims)
 	if err != nil {
 		return err
@@ -139,11 +126,10 @@ func resolveProfileDimensionsTx(ctx context.Context, tx pgx.Tx, profile string, 
 		return existingDims, nil
 	}
 	if requestedDims > 0 {
-		if _, err := tx.Exec(ctx, `INSERT INTO embedding_profile (space_id, profile, dimensions)
-VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, DefaultEmbeddingSpace, profile, requestedDims); err != nil {
+		if err := ensureEmbeddingProfileTx(ctx, tx, DefaultEmbeddingSpace, profile, requestedDims); err != nil {
 			return 0, err
 		}
-		return resolveProfileDimensionsTx(ctx, tx, profile, 0)
+		return requestedDims, nil
 	}
 	rows, err := tx.Query(ctx, `SELECT DISTINCT vector_dims(value) FROM media_embedding
 WHERE space_id=$1 AND profile='' AND status='ready' AND value IS NOT NULL LIMIT 2`, DefaultEmbeddingSpace)
@@ -160,11 +146,10 @@ WHERE space_id=$1 AND profile='' AND status='ready' AND value IS NOT NULL LIMIT 
 	if len(dims) > 1 {
 		return 0, errors.New("legacy embeddings have multiple dimensions; specify the active profile width")
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO embedding_profile (space_id, profile, dimensions)
-VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, DefaultEmbeddingSpace, profile, dims[0]); err != nil {
+	if err := ensureEmbeddingProfileTx(ctx, tx, DefaultEmbeddingSpace, profile, dims[0]); err != nil {
 		return 0, err
 	}
-	return resolveProfileDimensionsTx(ctx, tx, profile, 0)
+	return dims[0], nil
 }
 
 func FinishClassifierRebuild(ctx context.Context, pool *pgxpool.Pool, id int64) (bool, error) {
@@ -179,8 +164,7 @@ func NextClassifierWorkAt(ctx context.Context, pool *pgxpool.Pool) (*time.Time, 
 	var next *time.Time
 	err := pool.QueryRow(ctx, `SELECT LEAST(
  (SELECT min(due_at) FROM tag_classifier WHERE space_id=$1 AND processed<revision),
- (SELECT CASE WHEN EXISTS(SELECT FROM classifier_pool_dirty)
-  THEN pool_refreshed_at + interval '6 hours' END FROM tag_statistics_state)
+ (SELECT CASE WHEN pool_dirty THEN pool_refreshed_at + interval '6 hours' END FROM tag_statistics_state)
 )`, DefaultEmbeddingSpace).Scan(&next)
 	return next, err
 }
@@ -226,13 +210,13 @@ func (s *classifierSnapshot) read(ctx context.Context, tx pgx.Tx, rebuild bool) 
  ), weak_head AS (
  SELECT e.media_id,2 AS source FROM media_embedding e
  WHERE e.space_id=$2 AND e.profile=$3 AND e.status='ready' AND e.value IS NOT NULL
- AND l2_norm(e.value)>0 AND e.media_id >= $5
+ AND e.media_id >= $5
  AND NOT EXISTS(SELECT FROM confirmed c WHERE c.media_id=e.media_id)
  ORDER BY e.media_id LIMIT $4
  ), weak_tail AS (
  SELECT e.media_id,2 AS source FROM media_embedding e
  WHERE e.space_id=$2 AND e.profile=$3 AND e.status='ready' AND e.value IS NOT NULL
- AND l2_norm(e.value)>0 AND e.media_id < $5
+ AND e.media_id < $5
  AND NOT EXISTS(SELECT FROM confirmed c WHERE c.media_id=e.media_id)
  ORDER BY e.media_id LIMIT $4
  ), weak AS (
@@ -245,7 +229,7 @@ func (s *classifierSnapshot) read(ctx context.Context, tx pgx.Tx, rebuild bool) 
  )
  SELECT x.source,e.value FROM (SELECT * FROM confirmed UNION ALL SELECT * FROM weak) x
  JOIN media_embedding e ON e.media_id=x.media_id AND e.space_id=$2 AND e.profile=$3
- WHERE e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0
+ WHERE e.status='ready' AND e.value IS NOT NULL
  ORDER BY x.source,x.media_id`, s.tagID, DefaultEmbeddingSpace, s.profile, min(tagmodel.WeakLimit, 4*count), weakSampleCursor(s.tagID, s.profile))
 	if err != nil {
 		return err
@@ -296,7 +280,7 @@ func FitNextClassifier(ctx context.Context, pool *pgxpool.Pool, rebuild bool) (b
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(context.WithoutCancel(ctx))
 	err = s.read(ctx, tx, rebuild)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
@@ -331,7 +315,7 @@ func FitNextClassifier(ctx context.Context, pool *pgxpool.Pool, rebuild bool) (b
 	if err != nil {
 		return false, err
 	}
-	defer pubTx.Rollback(ctx)
+	defer pubTx.Rollback(context.WithoutCancel(ctx))
 	res, err := pubTx.Exec(ctx, `UPDATE tag_classifier SET processed=revision,weights=$4,bias=$5,model_version=$6,
  trained_at=now(),positives=$7,rejections=$8,weak=$9,pool_refreshed_at=$10,last_error=NULL
  WHERE tag_id=$1 AND space_id='vision' AND profile=$2 AND revision=$3`, s.tagID, s.profile, s.revision,

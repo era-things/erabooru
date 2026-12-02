@@ -13,8 +13,6 @@ import (
 const (
 	schemaLock        int64 = 731926484
 	mainSchemaVersion       = 6
-	v10SchemaVersion        = 10
-	v11SchemaVersion        = 11
 )
 
 //go:embed schema.sql
@@ -22,12 +20,6 @@ var schemaSQL string
 
 //go:embed upgrade_from_main.sql
 var upgradeFromMainSQL string
-
-//go:embed upgrade_from_v10.sql
-var upgradeFromV10SQL string
-
-//go:embed upgrade_from_v11.sql
-var upgradeFromV11SQL string
 
 func bootstrapSchema(ctx context.Context, cfg *pgx.ConnConfig) error {
 	conn, err := pgx.ConnectConfig(ctx, cfg)
@@ -66,7 +58,7 @@ SELECT to_regclass(format('%I.media', current_schema())) IS NOT NULL AND NOT EXI
 		return err
 	}
 	if incompatible {
-		return errors.New("database uses the previous schema; reset the PostgreSQL volume before starting this version")
+		return errors.New("database uses an unsupported schema without media generations")
 	}
 	var version int
 	if hasVersion {
@@ -74,36 +66,28 @@ SELECT to_regclass(format('%I.media', current_schema())) IS NOT NULL AND NOT EXI
 			return err
 		}
 	}
-	if version != 0 && version != mainSchemaVersion && version != v10SchemaVersion && version != v11SchemaVersion && version != currentSchemaVersion {
-		return fmt.Errorf("unsupported schema version %d; reset the PostgreSQL volume before starting this version", version)
+	switch version {
+	case 0, mainSchemaVersion, 12, 13, currentSchemaVersion:
+	default:
+		return fmt.Errorf("unsupported schema version %d", version)
 	}
-	if version < currentSchemaVersion {
-		// Statistics workers acquire their lock before touching the migrated tables.
+	if version != currentSchemaVersion {
+		// The production release takes this lock before changing source data.
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsWorkerLock); err != nil {
 			return err
 		}
-		switch version {
-		case mainSchemaVersion:
-			if _, err := tx.Exec(ctx, upgradeFromMainSQL); err != nil {
-				return err
-			}
-		case v10SchemaVersion:
-			if _, err := tx.Exec(ctx, upgradeFromV10SQL); err != nil {
-				return err
-			}
-		case v11SchemaVersion:
-			if _, err := tx.Exec(ctx, upgradeFromV11SQL); err != nil {
-				return err
-			}
+		if err := upgradeSchema(ctx, tx, version); err != nil {
+			return fmt.Errorf("upgrade schema version %d: %w", version, err)
 		}
 		if _, err := tx.Exec(ctx, schemaSQL); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO embedding_profile (space_id, profile, dimensions)
-SELECT DISTINCT ON (space_id, profile) space_id, profile, vector_dims(value)
-FROM media_embedding WHERE profile <> '' AND value IS NOT NULL
-ORDER BY space_id, profile ON CONFLICT DO NOTHING`); err != nil {
-			return err
+		if version == mainSchemaVersion {
+			if _, err := tx.Exec(ctx, `INSERT INTO embedding_profile (space_id, profile, dimensions)
+SELECT DISTINCT space_id, profile, vector_dims(value)
+FROM media_embedding WHERE profile <> '' AND value IS NOT NULL`); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO hidden_tag_filter (value) VALUES ('') ON CONFLICT DO NOTHING`); err != nil {
 			return err
@@ -126,6 +110,35 @@ ON CONFLICT (singleton) DO UPDATE SET version=EXCLUDED.version`, currentSchemaVe
 			return err
 		}
 		return bumpTagScorerRevisionTx(ctx, tx)
+	}
+	return nil
+}
+
+func upgradeSchema(ctx context.Context, tx pgx.Tx, version int) error {
+	switch version {
+	case mainSchemaVersion:
+		if _, err := tx.Exec(ctx, upgradeFromMainSQL); err != nil {
+			return err
+		}
+		fallthrough
+	case 12:
+		if _, err := tx.Exec(ctx, `
+ALTER TABLE embedding_space DROP COLUMN model, DROP COLUMN dimensions;
+ALTER TABLE tag_statistics_state ADD COLUMN pool_dirty boolean NOT NULL DEFAULT false;
+UPDATE tag_statistics_state SET pool_dirty = EXISTS (SELECT FROM classifier_pool_dirty);
+DROP TRIGGER IF EXISTS classifier_pool_changed ON media_embedding;
+DROP TABLE classifier_pool_dirty;
+DROP FUNCTION mark_classifier_pool_dirty();`); err != nil {
+			return err
+		}
+	case 13:
+		if _, err := tx.Exec(ctx, `
+DROP TRIGGER media_embedding_delta ON media_embedding;
+DROP TRIGGER media_ready_delta ON media;
+DROP TABLE embedding_delta;
+DROP FUNCTION record_embedding_delta(), record_media_ready_delta();`); err != nil {
+			return err
+		}
 	}
 	return nil
 }

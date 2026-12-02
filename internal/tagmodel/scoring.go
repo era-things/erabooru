@@ -7,8 +7,9 @@ import (
 	"math"
 	"slices"
 
+	"gonum.org/v1/gonum/blas"
+	"gonum.org/v1/gonum/blas/blas32"
 	"gonum.org/v1/gonum/floats"
-	"gonum.org/v1/gonum/mat"
 )
 
 const (
@@ -67,6 +68,29 @@ func NormalizeToFloat64(v []float32) ([]float64, bool) {
 	return out, true
 }
 
+func normalizeToFloat32(v []float32) ([]float32, bool) {
+	if len(v) == 0 {
+		return nil, false
+	}
+	out := make([]float32, len(v))
+	var squared float64
+	for _, val := range v {
+		f := float64(val)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, false
+		}
+		squared += f * f
+	}
+	if squared == 0 || math.IsNaN(squared) || math.IsInf(squared, 0) {
+		return nil, false
+	}
+	scale := 1 / math.Sqrt(squared)
+	for i, val := range v {
+		out[i] = float32(float64(val) * scale)
+	}
+	return out, true
+}
+
 func finiteFloat64Slice(v []float32) ([]float64, bool) {
 	if len(v) == 0 {
 		return nil, false
@@ -114,8 +138,8 @@ func (q QueryVector) Score(target []float32) (float64, bool) {
 	return floats.Dot(xUnit, q.Vec) + q.Bias, true
 }
 
-// Float32UnitScaled returns a float32 query vector safe for pgvector halfvec casts
-// alongside its scaled bias so SQL `<#> vector - bias` preserves score ordering.
+// Float32UnitScaled returns a float32 query vector safe for pgvector/VectorStore
+// alongside its scaled bias so `-dot(v, query) - bias` preserves score ordering.
 func (q QueryVector) Float32UnitScaled() ([]float32, float64) {
 	out := make([]float32, len(q.Vec))
 	scale := 1.0
@@ -147,11 +171,11 @@ type scorerEntry struct {
 	main          bool
 }
 
-// Scorer evaluates all candidate tag models for one profile using a single dense matrix multiply.
+// Scorer evaluates all candidate tag models for one profile using a single float32 matrix multiply.
 type Scorer struct {
 	dims    int
 	entries []scorerEntry
-	primary *mat.Dense
+	weights []float32 // len(entries) x dims row-major
 	biases  []float64
 }
 
@@ -160,7 +184,7 @@ type Scorer struct {
 func NewScorer(dims int, tags []TagInput) *Scorer {
 	entries := make([]scorerEntry, 0, len(tags))
 	biases := make([]float64, 0, len(tags))
-	var flat []float64
+	var flat []float32
 
 	for _, tag := range tags {
 		if tag.Name == "" || tag.Name == "tagme" || tag.PositiveCount <= 0 {
@@ -172,7 +196,7 @@ func NewScorer(dims int, tags []TagInput) *Scorer {
 		}
 		if dims == 0 {
 			dims = len(qv.Vec)
-			flat = make([]float64, 0, len(tags)*dims)
+			flat = make([]float32, 0, len(tags)*dims)
 		}
 		if len(qv.Vec) != dims {
 			continue
@@ -184,17 +208,15 @@ func NewScorer(dims int, tags []TagInput) *Scorer {
 			main:          qv.IsClassifier,
 		})
 		biases = append(biases, qv.Bias)
-		flat = append(flat, qv.Vec...)
+		for _, v := range qv.Vec {
+			flat = append(flat, float32(v))
+		}
 	}
 
-	var primary *mat.Dense
-	if len(entries) > 0 && dims > 0 {
-		primary = mat.NewDense(len(entries), dims, flat)
-	}
 	return &Scorer{
 		dims:    dims,
 		entries: entries,
-		primary: primary,
+		weights: flat,
 		biases:  biases,
 	}
 }
@@ -224,20 +246,26 @@ func (s *Scorer) Recommend(target []float32, excludedTagIDs map[int64]struct{}) 
 	if len(target) != s.dims {
 		return nil, nil, fmt.Errorf("target vector has %d dimensions, want %d", len(target), s.dims)
 	}
-	xUnit, ok := NormalizeToFloat64(target)
+	xUnit, ok := normalizeToFloat32(target)
 	if !ok {
 		return nil, nil, ErrInvalidTarget
 	}
 
-	scores := make([]float64, len(s.entries))
-	mat.NewVecDense(len(s.entries), scores).MulVec(s.primary, mat.NewVecDense(s.dims, xUnit))
-	floats.Add(scores, s.biases)
+	scores := make([]float32, len(s.entries))
+	blas32.Gemv(
+		blas.NoTrans,
+		1,
+		blas32.General{Rows: len(s.entries), Cols: s.dims, Stride: s.dims, Data: s.weights},
+		blas32.Vector{N: s.dims, Inc: 1, Data: xUnit},
+		0,
+		blas32.Vector{N: len(s.entries), Inc: 1, Data: scores},
+	)
 
 	for i, entry := range s.entries {
 		if _, excluded := excludedTagIDs[entry.tagID]; excluded {
 			continue
 		}
-		score := scores[i]
+		score := float64(scores[i]) + s.biases[i]
 		if math.IsNaN(score) || math.IsInf(score, 0) {
 			continue
 		}

@@ -59,7 +59,9 @@ func TestEmbeddingRetriesAndTerminalGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	start(false)
-	vector := pgvector.NewVector(make([]float32, 768))
+	vecSlice := make([]float32, 768)
+	vecSlice[0] = 1
+	vector := pgvector.NewVector(vecSlice)
 	if err := CompleteEmbedding(ctx, pool, id, "generation", DefaultEmbeddingSpace, vector); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("terminal completion accepted: %v", err)
 	}

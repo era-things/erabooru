@@ -97,7 +97,7 @@ type StagedOriginal struct {
 }
 
 func (s *Store) StageOriginal(ctx context.Context, src io.Reader) (_ *StagedOriginal, retErr error) {
-	tmp, err := s.createIncoming(ctx, "upload-*")
+	tmp, err := s.createIncoming(ctx, "upload-*", true)
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +154,7 @@ func (s *Store) PutPreview(ctx context.Context, id string, src io.Reader) error 
 }
 
 func (s *Store) writeAtomic(ctx context.Context, target string, src io.Reader, syncFile bool) error {
-	tmp, err := s.createIncoming(ctx, ".incoming-*")
+	tmp, err := s.createIncoming(ctx, ".incoming-*", false)
 	if err != nil {
 		return err
 	}

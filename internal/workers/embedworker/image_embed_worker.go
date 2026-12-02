@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"era/booru/internal/config"
@@ -27,18 +28,19 @@ import (
 	"github.com/riverqueue/river"
 )
 
-// ImageEmbedWorker generates vision embeddings for images.
+// ImageEmbedWorker generates vision embeddings for images and videos.
 type ImageEmbedWorker struct {
 	river.WorkerDefaults[queue.EmbedArgs]
 	Store   *storage.Store
 	DB      *pgxpool.Pool
+	Engine  *embed.Engine
 	Batcher *processing.FrameBatcher
 	Decode  processing.Limiter
 	TagSync tagworker.Notifier
 }
 
 func (w *ImageEmbedWorker) Work(ctx context.Context, job *river.Job[queue.EmbedArgs]) (retErr error) {
-	if !embed.Ready() {
+	if w.Engine == nil || !w.Engine.Ready() {
 		return river.JobSnooze(5 * time.Second)
 	}
 	timings := job.Args.Timings
@@ -69,8 +71,8 @@ func (w *ImageEmbedWorker) Work(ctx context.Context, job *river.Job[queue.EmbedA
 	}
 
 	var vec []float32
-	inputSize := embed.InputSpatialSize()
-	profile := embed.ActiveProfile()
+	inputSize := w.Engine.InputSpatialSize()
+	profile := w.Engine.ActiveProfile()
 	if config.IsVideoFormat(media.Format) {
 		vec, err = w.videoEmbedding(ctx, job.Args.Key, media, inputSize)
 		if err != nil {
@@ -78,10 +80,18 @@ func (w *ImageEmbedWorker) Work(ctx context.Context, job *river.Job[queue.EmbedA
 			return queue.CancelPermanentMediaError(err, "embedding", job.Args.Key)
 		}
 	} else {
-		profile = profile.ForImagePreview(media.VipsPreview)
 		previewPath := w.Store.PreviewPath(job.Args.Key)
+		waitAt := time.Now()
+		release, err := w.Decode.Acquire(ctx)
+		if err != nil {
+			return err
+		}
 		preparedAt := time.Now()
-		raw, prepareErr := embed.PrepareImageFile(previewPath, inputSize)
+		raw, prepareErr := func() ([]byte, error) {
+			defer release()
+			return embed.PrepareImageFile(previewPath, inputSize)
+		}()
+		timings.DecodeWait += preparedAt.Sub(waitAt)
 		timings.Prepare += time.Since(preparedAt)
 		if prepareErr != nil {
 			if _, statErr := os.Stat(previewPath); statErr != nil {
@@ -203,26 +213,64 @@ func runFFmpegRaw(ctx context.Context, args []string) ([]byte, error) {
 	return output, nil
 }
 
+const seekSeekWorkers = 2
+
 func extractVideoFrames(ctx context.Context, src string, duration, samples, size int) ([][]byte, error) {
 	if samples < 1 || size < 1 {
 		return nil, processing.PermanentMedia(fmt.Errorf("invalid video sampling dimensions"))
 	}
 	frameBytes := 3 * size * size
 	if videoSamplingMode(duration) == "seek" {
+		seekCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		slots := make([][]byte, samples)
+		errs := make([]error, samples)
+		jobs := make(chan int, samples)
+		for i := range samples {
+			jobs <- i
+		}
+		close(jobs)
+
+		workers := min(samples, seekSeekWorkers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					if seekCtx.Err() != nil {
+						return
+					}
+					seek := (float64(i) + 0.5) * float64(duration) / float64(samples)
+					output, err := runFFmpegRaw(seekCtx, videoSeekArgs(src, size, seek))
+					if err != nil {
+						errs[i] = err
+						cancel()
+						return
+					}
+					if len(output) == 0 {
+						continue
+					}
+					if len(output) != frameBytes {
+						errs[i] = processing.PermanentMedia(fmt.Errorf("unexpected raw buffer length %d", len(output)))
+						cancel()
+						return
+					}
+					slots[i] = output
+				}
+			}()
+		}
+		wg.Wait()
+
 		frames := make([][]byte, 0, samples)
 		for i := range samples {
-			seek := (float64(i) + 0.5) * float64(duration) / float64(samples)
-			output, err := runFFmpegRaw(ctx, videoSeekArgs(src, size, seek))
-			if err != nil {
-				return nil, err
+			if errs[i] != nil {
+				return nil, errs[i]
 			}
-			if len(output) == 0 {
-				continue
+			if len(slots[i]) > 0 {
+				frames = append(frames, slots[i])
 			}
-			if len(output) != frameBytes {
-				return nil, processing.PermanentMedia(fmt.Errorf("unexpected raw buffer length %d", len(output)))
-			}
-			frames = append(frames, output)
 		}
 		return frames, nil
 	}

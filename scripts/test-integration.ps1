@@ -10,12 +10,14 @@ if ($LASTEXITCODE -ne 0 -or $container -notmatch '^[0-9a-f]{64}$') {
 
 $previousDsn = $env:TEST_DATABASE_DSN
 try {
-    $binding = docker port $container 5432/tcp
-    if ($LASTEXITCODE -ne 0 -or $binding -notmatch '^127\.0\.0\.1:(\d+)$') {
-        throw 'Could not find the pgvector test port.'
-    }
-    $port = $Matches[1]
     $deadline = (Get-Date).AddSeconds(45)
+    do {
+        $binding = docker port $container 5432/tcp 2>$null
+        if ($LASTEXITCODE -eq 0 -and $binding -match '^127\.0\.0\.1:(\d+)$') { break }
+        if ((Get-Date) -ge $deadline) { throw 'Could not find the pgvector test port.' }
+        Start-Sleep -Milliseconds 500
+    } while ($true)
+    $port = $Matches[1]
     do {
         docker exec $container pg_isready -q -h 127.0.0.1 -U erabooru -d erabooru_test
         if ($LASTEXITCODE -eq 0) { break }
@@ -25,7 +27,7 @@ try {
 
     $env:TEST_DATABASE_DSN = "postgres://erabooru:erabooru_test@127.0.0.1:$port/erabooru_test?sslmode=disable"
     # Database integration packages share this disposable database.
-    & $Go test -count=1 -p 1 ./...
+    & $Go test -count=1 -p 1 ./cmd/... ./internal/...
     $testExit = $LASTEXITCODE
 } finally {
     $env:TEST_DATABASE_DSN = $previousDsn

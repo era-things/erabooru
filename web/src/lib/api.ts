@@ -32,12 +32,49 @@ export class ApiError extends Error {
 	}
 }
 
-async function handleJson<T>(res: Response): Promise<T> {
-	if (!res.ok) throw new ApiError(res.status, `HTTP ${res.status} ${res.statusText}`);
+interface RequestOptions extends RequestInit {
+	errorMessage?: (status: number, body: { error?: string } | null) => string;
+	ignoreStatuses?: number[];
+}
+
+async function parseErrorBody(res: Response): Promise<{ error?: string } | null> {
+	return res
+		.json()
+		.then((data) => (data && typeof data === 'object' ? (data as { error?: string }) : null))
+		.catch(() => null);
+}
+
+async function requestResponse(path: string, options: RequestOptions = {}): Promise<Response> {
+	const { errorMessage, ignoreStatuses, ...init } = options;
+	const res = await fetch(`${apiBase}${path}`, init);
+	if (!res.ok && !ignoreStatuses?.includes(res.status)) {
+		const body = await parseErrorBody(res);
+		const message =
+			errorMessage?.(res.status, body) ?? body?.error ?? `HTTP ${res.status} ${res.statusText}`;
+		throw new ApiError(res.status, message);
+	}
+	return res;
+}
+
+async function requestJson<T>(path: string, options?: RequestOptions): Promise<T> {
+	const res = await requestResponse(path, options);
 	return res.json() as Promise<T>;
 }
 
-export async function fetchMediaPreviews(
+async function requestVoid(path: string, options?: RequestOptions): Promise<void> {
+	await requestResponse(path, options);
+}
+
+function jsonPost(body: unknown, signal?: AbortSignal): RequestInit {
+	return {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify(body),
+		signal
+	};
+}
+
+export function fetchMediaPreviews(
 	query: string,
 	pageSize: number,
 	vectorQuery?: string | null,
@@ -46,27 +83,19 @@ export async function fetchMediaPreviews(
 	seed?: string | null
 ): Promise<MediaPreviewsResponse> {
 	const params = buildSearchParams({ pageSize, query, vectorQuery, cursor, seed });
-	const res = await fetch(`${apiBase}/media/previews?${params.toString()}`, { signal });
-	return handleJson(res);
+	return requestJson(`/media/previews?${params.toString()}`, { signal });
 }
 
-export async function fetchMediaDetail(id: string, signal?: AbortSignal): Promise<MediaDetail> {
-	const res = await fetch(`${apiBase}/media/${id}`, { signal });
-	return handleJson(res);
+export function fetchMediaDetail(id: string, signal?: AbortSignal): Promise<MediaDetail> {
+	return requestJson(`/media/${id}`, { signal });
 }
 
-export async function deleteMedia(id: string): Promise<void> {
-	const res = await fetch(`${apiBase}/media/${id}`, { method: 'DELETE' });
-	if (!res.ok) throw new Error(`HTTP ${res.status}`);
+export function deleteMedia(id: string): Promise<void> {
+	return requestVoid(`/media/${id}`, { method: 'DELETE' });
 }
 
-export async function updateMediaTags(id: string, tags: string[]): Promise<void> {
-	const res = await fetch(`${apiBase}/media/${id}/tags`, {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ tags })
-	});
-	if (!res.ok) throw new Error(`HTTP ${res.status}`);
+export function updateMediaTags(id: string, tags: string[]): Promise<void> {
+	return requestVoid(`/media/${id}/tags`, jsonPost({ tags }));
 }
 
 export interface TagRecommendationsResponse {
@@ -85,24 +114,18 @@ interface TagFeedbackResult {
 	tag_removed: boolean;
 }
 
-export async function fetchTagRecommendations(
+export function fetchTagRecommendations(
 	id: string,
 	signal?: AbortSignal
 ): Promise<TagRecommendationsResponse> {
-	return handleJson(await fetch(`${apiBase}/media/${id}/tag-recommendations`, { signal }));
+	return requestJson(`/media/${id}/tag-recommendations`, { signal });
 }
 
-export async function sendTagFeedback(
-	id: string,
-	tag: string,
-	action: TagFeedbackAction
-): Promise<void> {
-	const res = await fetch(`${apiBase}/media/${id}/tag-feedback`, {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ tag, action })
+export function sendTagFeedback(id: string, tag: string, action: TagFeedbackAction): Promise<void> {
+	return requestVoid(`/media/${id}/tag-feedback`, {
+		...jsonPost({ tag, action }),
+		errorMessage: (status) => `Could not save tag feedback (HTTP ${status})`
 	});
-	if (!res.ok) throw new ApiError(res.status, `Could not save tag feedback (HTTP ${res.status})`);
 }
 
 export async function sendTagFeedbackBatch(
@@ -110,12 +133,11 @@ export async function sendTagFeedbackBatch(
 	tag: string,
 	action: TagFeedbackAction
 ): Promise<TagFeedbackResult[]> {
-	const res = await fetch(`${apiBase}/tags/feedback`, {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ ids, tag, action })
-	});
-	return (await handleJson<{ results: TagFeedbackResult[] }>(res)).results;
+	const data = await requestJson<{ results: TagFeedbackResult[] }>(
+		'/tags/feedback',
+		jsonPost({ ids, tag, action })
+	);
+	return data.results;
 }
 
 export interface TagStatisticsStatus {
@@ -126,27 +148,23 @@ export interface TagStatisticsStatus {
 	tags: number;
 }
 
-export async function fetchTagStatisticsStatus(signal?: AbortSignal): Promise<TagStatisticsStatus> {
-	return handleJson(await fetch(`${apiBase}/settings/tag-statistics`, { signal }));
+export function fetchTagStatisticsStatus(signal?: AbortSignal): Promise<TagStatisticsStatus> {
+	return requestJson('/settings/tag-statistics', { signal });
 }
 
-export async function rebuildTagStatistics(
-	legacyProfile = '',
-	signal?: AbortSignal
-): Promise<void> {
+export function rebuildTagStatistics(legacyProfile = '', signal?: AbortSignal): Promise<void> {
 	const query = legacyProfile ? `?legacy_profile=${encodeURIComponent(legacyProfile)}` : '';
-	const res = await fetch(`${apiBase}/settings/tag-statistics/rebuild${query}`, {
+	return requestVoid(`/settings/tag-statistics/rebuild${query}`, {
 		method: 'POST',
-		signal
+		signal,
+		errorMessage: (status) => `Could not start rebuild (HTTP ${status})`
 	});
-	if (!res.ok) throw new ApiError(res.status, `Could not start rebuild (HTTP ${res.status})`);
 }
 
-export async function uploadMedia(file: File): Promise<{ id: string; existed: boolean }> {
+export function uploadMedia(file: File): Promise<{ id: string; existed: boolean }> {
 	const body = new FormData();
 	body.append('file', file, file.name);
-	const res = await fetch(`${apiBase}/media`, { method: 'POST', body });
-	return handleJson(res);
+	return requestJson('/media', { method: 'POST', body });
 }
 
 interface MediaIngestion extends MediaItem {
@@ -159,8 +177,10 @@ export async function fetchMediaIngestion(
 ): Promise<MediaIngestion[]> {
 	const params = new URLSearchParams();
 	for (const id of ids) params.append('id', id);
-	const res = await fetch(`${apiBase}/media/ingestion?${params}`, { signal });
-	return (await handleJson<{ media: MediaIngestion[] }>(res)).media;
+	const data = await requestJson<{ media: MediaIngestion[] }>(`/media/ingestion?${params}`, {
+		signal
+	});
+	return data.media;
 }
 
 export interface RepairScan {
@@ -177,14 +197,12 @@ export interface RepairScan {
 	result?: { processing_jobs: number; embedding_jobs: number; cleanup_jobs: number } | null;
 }
 
-export async function startMediaRepair(signal: AbortSignal): Promise<RepairScan> {
-	const res = await fetch(`${apiBase}/admin/regenerate`, { method: 'POST', signal });
-	return handleJson(res);
+export function startMediaRepair(signal: AbortSignal): Promise<RepairScan> {
+	return requestJson('/admin/regenerate', { method: 'POST', signal });
 }
 
-export async function fetchMediaRepair(id: number, signal: AbortSignal): Promise<RepairScan> {
-	const res = await fetch(`${apiBase}/admin/regenerate/${id}`, { signal });
-	return handleJson(res);
+export function fetchMediaRepair(id: number, signal: AbortSignal): Promise<RepairScan> {
+	return requestJson(`/admin/regenerate/${id}`, { signal });
 }
 
 export const metadataExportURL = `${apiBase}/admin/export-tags`;
@@ -198,19 +216,27 @@ export async function importMediaTags(file: File): Promise<number> {
 		},
 		body: file
 	});
-	const payload: { error?: string; records_restored: number } = await res.json();
+	const payload = (await parseErrorBody(res)) as {
+		error?: string;
+		records_restored?: number;
+	} | null;
 	if (!res.ok) {
-		throw new ApiError(
-			res.status,
-			`${payload.error ?? res.statusText}. Records restored before the error: ${payload.records_restored}.`
-		);
+		if (payload && typeof payload.records_restored === 'number') {
+			throw new ApiError(
+				res.status,
+				`${payload.error ?? res.statusText}. Records restored before the error: ${payload.records_restored}.`
+			);
+		}
+		throw new ApiError(res.status, payload?.error ?? `HTTP ${res.status} ${res.statusText}`);
+	}
+	if (!payload || typeof payload.records_restored !== 'number') {
+		throw new ApiError(res.status, 'Invalid import response from server.');
 	}
 	return payload.records_restored;
 }
 
 export async function fetchTags(signal?: AbortSignal): Promise<TagCount[]> {
-	const res = await fetch(`${apiBase}/tags`, { signal });
-	const data = await handleJson<{ tags: TagCount[] }>(res);
+	const data = await requestJson<{ tags: TagCount[] }>('/tags', { signal });
 	return data.tags;
 }
 
@@ -218,13 +244,13 @@ export interface TagReviewResponse extends MediaPreviewsResponse {
 	representatives: MediaItem[];
 }
 
-export async function fetchTagReview(
+export function fetchTagReview(
 	tag: string,
 	cursor = '',
 	signal?: AbortSignal
 ): Promise<TagReviewResponse> {
 	const params = new URLSearchParams({ tag, cursor });
-	return handleJson(await fetch(`${apiBase}/tags/review?${params}`, { signal }));
+	return requestJson(`/tags/review?${params}`, { signal });
 }
 
 export async function fetchTagSuggestions(
@@ -232,45 +258,30 @@ export async function fetchTagSuggestions(
 	signal?: AbortSignal
 ): Promise<TagCount[]> {
 	const params = new URLSearchParams({ q: prefix });
-	const res = await fetch(`${apiBase}/tags/suggest?${params.toString()}`, { signal });
-	const data = await handleJson<{ tags: TagCount[] }>(res);
+	const data = await requestJson<{ tags: TagCount[] }>(`/tags/suggest?${params.toString()}`, {
+		signal
+	});
 	return data.tags;
 }
 
-export async function fetchHiddenTagFilters(
-	signal?: AbortSignal
-): Promise<HiddenTagFiltersResponse> {
-	const res = await fetch(`${apiBase}/settings/hidden-tags`, { signal });
-	return handleJson<HiddenTagFiltersResponse>(res);
+export function fetchHiddenTagFilters(signal?: AbortSignal): Promise<HiddenTagFiltersResponse> {
+	return requestJson('/settings/hidden-tags', { signal });
 }
 
-export async function createHiddenTagFilter(value: string): Promise<void> {
-	const res = await fetch(`${apiBase}/settings/hidden-tags`, {
+export function createHiddenTagFilter(value: string): Promise<void> {
+	return requestVoid('/settings/hidden-tags', jsonPost({ value }));
+}
+
+export function selectHiddenTagFilter(id: number): Promise<void> {
+	return requestVoid(`/settings/hidden-tags/${id}/select`, {
 		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ value })
+		errorMessage: (status) => `HTTP ${status}`
 	});
-	if (!res.ok) {
-		const message = await res.json().catch(() => ({}));
-		throw new Error(message.error ?? `HTTP ${res.status}`);
-	}
 }
 
-export async function selectHiddenTagFilter(id: number): Promise<void> {
-	const res = await fetch(`${apiBase}/settings/hidden-tags/${id}/select`, {
-		method: 'POST'
+export function deleteHiddenTagFilter(id: number): Promise<void> {
+	return requestVoid(`/settings/hidden-tags/${id}`, {
+		method: 'DELETE',
+		ignoreStatuses: [404]
 	});
-	if (!res.ok) {
-		throw new Error(`HTTP ${res.status}`);
-	}
-}
-
-export async function deleteHiddenTagFilter(id: number): Promise<void> {
-	const res = await fetch(`${apiBase}/settings/hidden-tags/${id}`, {
-		method: 'DELETE'
-	});
-	if (!res.ok && res.status !== 404) {
-		const message = await res.json().catch(() => ({}));
-		throw new Error(message.error ?? `HTTP ${res.status}`);
-	}
 }

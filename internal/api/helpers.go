@@ -1,14 +1,20 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strings"
+	"sync"
 
+	"era/booru/internal/config"
+	"era/booru/internal/db"
 	"era/booru/internal/storage"
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
@@ -98,4 +104,81 @@ func normalizeTags(tags []string) []string {
 		}
 	}
 	return clean
+}
+
+// abortInternalError logs err with context and aborts the Gin request with 500.
+func abortInternalError(c *gin.Context, action string, err error) {
+	log.Printf("%s: %v", action, err)
+	c.AbortWithStatus(http.StatusInternalServerError)
+}
+
+func isRequestTooLarge(err error) bool {
+	var limitErr *http.MaxBytesError
+	return errors.As(err, &limitErr)
+}
+
+func applyMaxBodyBytes(c *gin.Context, maxBytes int64) bool {
+	if maxBytes <= 0 {
+		maxBytes = config.DefaultMaxUploadBytes
+	}
+	if c.Request != nil && c.Request.ContentLength > maxBytes {
+		c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body exceeds upload limit"})
+		return false
+	}
+	if c.Request != nil && c.Request.Body != nil {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
+	}
+	return true
+}
+
+// HiddenFilterCache caches the active hidden tag filter expression across requests.
+type HiddenFilterCache struct {
+	mu       sync.RWMutex
+	loaded   bool
+	value    string
+	revision uint64
+}
+
+// NewHiddenFilterCache constructs an empty HiddenFilterCache.
+func NewHiddenFilterCache() *HiddenFilterCache {
+	return &HiddenFilterCache{}
+}
+
+func (c *HiddenFilterCache) get(ctx context.Context, pool *pgxpool.Pool) (string, error) {
+	if c == nil {
+		return db.ActiveHiddenTagFilterValue(ctx, pool)
+	}
+	c.mu.RLock()
+	if c.loaded {
+		val := c.value
+		c.mu.RUnlock()
+		return val, nil
+	}
+	revision := c.revision
+	c.mu.RUnlock()
+
+	val, err := db.ActiveHiddenTagFilterValue(ctx, pool)
+	if err != nil {
+		return "", err
+	}
+	c.mu.Lock()
+	if c.loaded {
+		val = c.value
+	} else if c.revision == revision {
+		c.value = val
+		c.loaded = true
+	}
+	c.mu.Unlock()
+	return val, nil
+}
+
+func (c *HiddenFilterCache) invalidate() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.revision++
+	c.loaded = false
+	c.value = ""
+	c.mu.Unlock()
 }

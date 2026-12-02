@@ -52,17 +52,14 @@
 	}
 
 	type MediaPollResult = { skipped: true } | { skipped: false; detail: MediaDetail };
-	let activeId = '';
-	let activeGeneration = 0;
 
 	const mediaPoller = createPoller<MediaPollResult>({
 		intervalMs: 1000,
 		maxFailures: 3,
 		shouldRetryError: (err) => !(err instanceof ApiError && err.status === 404),
 		poll: async (signal) => {
-			const id = activeId;
-			if (!id) return { skipped: true };
-			if (mutation !== 'idle') return { skipped: true };
+			const id = page.params.id;
+			if (!id || mutation !== 'idle') return { skipped: true };
 			const revision = mutationRevision;
 			try {
 				const detail = await fetchMediaDetail(id, signal);
@@ -74,14 +71,12 @@
 			}
 		},
 		onData: (result) => {
-			if (!isCurrent(activeId, activeGeneration)) return false;
 			if (result.skipped) return true;
 			applyMediaDetail(result.detail);
 			mediaLoadError = '';
 			return shouldPollMedia(result.detail);
 		},
 		onError: (err) => {
-			if (!isCurrent(activeId, activeGeneration)) return;
 			console.error('failed to load media', err);
 			mediaLoadError =
 				err instanceof ApiError && err.status === 404
@@ -93,9 +88,7 @@
 	$effect(() => {
 		const id = page.params.id;
 		if (!id) return;
-		const generation = ++routeGeneration;
-		activeId = id;
-		activeGeneration = generation;
+		routeGeneration++;
 		mutationRevision++;
 		mutation = 'idle';
 		media = null;
@@ -111,6 +104,25 @@
 
 	function isCurrent(id: string, generation: number) {
 		return generation === routeGeneration && page.params.id === id;
+	}
+
+	async function runMutation(
+		kind: 'saving' | 'deleting' | 'feedback',
+		action: (id: string, generation: number) => Promise<void>
+	) {
+		if (!media || mutation !== 'idle') return;
+		const id = media.id;
+		const generation = routeGeneration;
+		mutation = kind;
+		mutationRevision++;
+		try {
+			await action(id, generation);
+		} finally {
+			if (isCurrent(id, generation)) {
+				mutationRevision++;
+				mutation = 'idle';
+			}
+		}
 	}
 
 	async function refreshAfterTagChange(id: string, generation: number) {
@@ -129,67 +141,52 @@
 		if (!media || mutation !== 'idle') return;
 		const id = media.id;
 		const generation = routeGeneration;
-		void confirmation.show('Delete this media?', 'Delete', () => void remove(id, generation));
+		void confirmation.show('Delete this media?', 'Delete', () => {
+			if (media?.id === id && isCurrent(id, generation)) void remove();
+		});
 	}
 
-	async function remove(id: string, generation: number) {
-		if (!isCurrent(id, generation) || mutation !== 'idle') return;
-		mutationError = '';
-		mutation = 'deleting';
-		mutationRevision++;
-		try {
-			await deleteMedia(id);
-			if (isCurrent(id, generation)) await goto('/');
-		} catch (err) {
-			if (isCurrent(id, generation)) {
-				console.error('delete failed', err);
-				mutationError = 'Could not delete the media. Please try again.';
+	function remove() {
+		return runMutation('deleting', async (id, generation) => {
+			mutationError = '';
+			try {
+				await deleteMedia(id);
+				if (isCurrent(id, generation)) await goto('/');
+			} catch (err) {
+				if (isCurrent(id, generation)) {
+					console.error('delete failed', err);
+					mutationError = 'Could not delete the media. Please try again.';
+				}
 			}
-		} finally {
-			if (isCurrent(id, generation)) mutation = 'idle';
-		}
+		});
 	}
 
-	async function saveTags() {
-		if (!media || mutation !== 'idle') return;
-		const id = media.id;
-		const generation = routeGeneration;
-		const tags = tagsInput.split(/\s+/).filter((t) => t.length > 0);
-		mutationError = '';
-		mutation = 'saving';
-		mutationRevision++;
-		let saved = false;
-		try {
-			await updateMediaTags(id, tags);
-			saved = true;
-			await refreshAfterTagChange(id, generation);
-		} catch (err) {
-			if (isCurrent(id, generation)) {
-				console.error('failed to save tags', err);
-				mutationError = saved
-					? 'Tags were saved. Reload the page to see the updated tags.'
-					: 'Could not save the tags. Please try again.';
+	function saveTags() {
+		return runMutation('saving', async (id, generation) => {
+			const tags = tagsInput.split(/\s+/).filter((t) => t.length > 0);
+			mutationError = '';
+			let saved = false;
+			try {
+				await updateMediaTags(id, tags);
+				saved = true;
+				await refreshAfterTagChange(id, generation);
+			} catch (err) {
+				if (isCurrent(id, generation)) {
+					console.error('failed to save tags', err);
+					mutationError = saved
+						? 'Tags were saved. Reload the page to see the updated tags.'
+						: 'Could not save the tags. Please try again.';
+				}
 			}
-		} finally {
-			if (isCurrent(id, generation)) {
-				mutationRevision++;
-				mutation = 'idle';
-			}
-		}
+		});
 	}
 
-	async function feedbackTag(tag: string, action: TagFeedbackAction) {
-		if (!media || edit || mutation !== 'idle') return;
-		const id = media.id;
-		const generation = routeGeneration;
-		mutation = 'feedback';
-		mutationRevision++;
-		try {
+	function feedbackTag(tag: string, action: TagFeedbackAction) {
+		if (edit) return Promise.resolve();
+		return runMutation('feedback', async (id, generation) => {
 			await sendTagFeedback(id, tag, action);
 			await refreshAfterTagChange(id, generation);
-		} finally {
-			if (isCurrent(id, generation)) mutation = 'idle';
-		}
+		});
 	}
 
 	function formatDate(date: string): string {
@@ -238,8 +235,8 @@
 			? `--media-height: calc(100dvh - ${navigationHeight}px - 2rem); --media-aspect-ratio: ${aspectRatio}`
 			: `--media-height: calc(100dvh - ${navigationHeight}px - 2rem)`}
 	>
-		<div class="flex flex-row items-start gap-6 py-4">
-			<div class="flex w-60 shrink-0 flex-col gap-4">
+		<div class="flex flex-col items-start gap-6 py-4 md:flex-row">
+			<div class="flex w-full shrink-0 flex-col gap-4 md:w-60">
 				<div class="text-sm">
 					<p class="font-semibold">Tags</p>
 					{#if media.tags.length}

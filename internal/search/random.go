@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"strings"
 
 	"era/booru/internal/db"
@@ -12,8 +13,14 @@ import (
 
 type randomCursor struct {
 	Seed string `json:"seed"`
-	Rank string `json:"rank"`
+	Rank int64  `json:"rank"`
 	ID   string `json:"id"`
+}
+
+func seedHashInt64(seed string) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(seed))
+	return int64(h.Sum64())
 }
 
 // RandomMedia gives each ID a deterministic random rank for the supplied seed.
@@ -26,14 +33,15 @@ func RandomMedia(ctx context.Context, pool *pgxpool.Pool, expr, seed string, lim
 	if position.ID != "" && position.Seed != seed {
 		return nil, "", fmt.Errorf("%w: random seed changed", ErrInvalidCursor)
 	}
-	args := []any{seed}
+	seedHash := seedHashInt64(seed)
+	args := []any{seedHash}
 	conditions := []string{"m.status='ready'"}
 	where, filterArgs := WhereSQL(expr, 2)
 	args = append(args, filterArgs...)
 	if where != "" {
 		conditions = append(conditions, where)
 	}
-	const rank = "md5($1::text || ':' || m.id)"
+	const rank = "hashtextextended(m.id, $1)"
 	if position.ID != "" {
 		args = append(args, position.Rank, position.ID)
 		conditions = append(conditions, fmt.Sprintf("(%s,m.id)>($%d,$%d)", rank, len(args)-1, len(args)))
@@ -45,7 +53,7 @@ func RandomMedia(ctx context.Context, pool *pgxpool.Pool, expr, seed string, lim
 		return nil, "", err
 	}
 	return collectMediaPage(rows, limit, func(row pgx.Row, m *db.Media) (randomCursor, error) {
-		var rank string
+		var rank int64
 		err := row.Scan(&m.ID, &m.Generation, &m.OriginalName, &m.Format, &m.Width, &m.Height, &m.Duration, &m.Size, &m.UploadedAt, &rank)
 		return randomCursor{Seed: seed, Rank: rank, ID: m.ID}, err
 	})

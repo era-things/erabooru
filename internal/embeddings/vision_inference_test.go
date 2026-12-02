@@ -13,10 +13,12 @@ func TestNativeVisionBatchMatchesIndividual(t *testing.T) {
 	if dir == "" {
 		t.Skip("set MODEL_TEST_DIR to cached SigLIP model directory")
 	}
-	if err := Load(dir); err != nil {
+	engine := NewEngine(1)
+	defer engine.Close()
+	if err := engine.Load(dir); err != nil {
 		t.Fatal(err)
 	}
-	size := InputSpatialSize()
+	size := engine.InputSpatialSize()
 	frames := make([][]byte, 4)
 	for i := range frames {
 		frames[i] = make([]byte, 3*size*size)
@@ -26,16 +28,16 @@ func TestNativeVisionBatchMatchesIndividual(t *testing.T) {
 			frames[i][pixel*3+2] = byte(i * 47)
 		}
 	}
-	batch, err := VisionEmbeddingsRGB24(frames)
+	batch, err := engine.VisionEmbeddingsRGB24(frames)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i, frame := range frames {
-		single, err := VisionEmbeddingsRGB24([][]byte{frame})
+		single, err := engine.VisionEmbeddingsRGB24([][]byte{frame})
 		if err != nil {
 			t.Fatal(err)
 		}
-		dims := ActiveProfile().Dimensions
+		dims := engine.ActiveProfile().Dimensions
 		if dims <= 0 || len(batch[i]) != dims || len(single[0]) != dims {
 			t.Fatal("unexpected embedding dimension")
 		}

@@ -3,7 +3,6 @@ package mediaworker
 import (
 	"bytes"
 	"context"
-	"errors"
 	"image"
 	"image/jpeg"
 	"io"
@@ -14,7 +13,6 @@ import (
 	"time"
 
 	"era/booru/internal/processing"
-	"era/booru/internal/queue"
 	"golang.org/x/image/bmp"
 	"golang.org/x/image/tiff"
 )
@@ -58,10 +56,7 @@ func TestImagePreviewFromOriginal(t *testing.T) {
 			if err != nil || cfg.Width*test.height != cfg.Height*test.width || max(cfg.Width, cfg.Height) > 512 {
 				t.Fatalf("unexpected JPEG preview: %dx%d, %v", cfg.Width, cfg.Height, err)
 			}
-			if test.format == "bmp" && item.VipsPreview {
-				t.Fatal("BMP did not use the fallback")
-			}
-			if item.VipsPreview && bytes.Contains(preview, []byte("Exif\x00\x00")) {
+			if bytes.Contains(preview, []byte("Exif\x00\x00")) {
 				t.Fatal("preview retained the original EXIF")
 			}
 		})
@@ -158,27 +153,7 @@ func TestDetectVideoFormat(t *testing.T) {
 	}
 }
 
-func TestHEIFFallbackPreservesTransientErrors(t *testing.T) {
-	ctx := context.Background()
-	missingBinErr := errors.New("ffprobe: exec: executable file not found")
-	got := missingHEIFConverterError("heif", missingBinErr)
-	if errors.Is(got, processing.ErrPermanentMedia) {
-		t.Fatalf("transient error marked permanent: %v", got)
-	}
-	if retried := queue.CancelPermanentMediaError(got, "ingestion", "key"); retried != missingBinErr {
-		t.Fatalf("transient HEIF fallback error should stay retryable, got %v", retried)
-	}
-
-	permanentDecodeErr := processing.PermanentMedia(errors.New("ffprobe could not decode an image frame"))
-	got = missingHEIFConverterError("avif", permanentDecodeErr)
-	if !errors.Is(got, processing.ErrPermanentMedia) {
-		t.Fatalf("permanent HEIF error lost marker: %v", got)
-	}
-	if _, _, _, err := ingestImageWithHEIFConverter(ctx, filepath.Join(t.TempDir(), "missing.heif"), "heif", func() (string, error) {
-		return "", exec.ErrNotFound
-	}); err == nil || errors.Is(err, processing.ErrPermanentMedia) {
-		t.Fatalf("transient HEIF fallback failure became permanent: %v", err)
-	}
+func TestFFmpegStderrClassifiesPermanentVsTransient(t *testing.T) {
 	if !processing.IsPermanentFFmpegStderr("Invalid data found when processing input") {
 		t.Fatal("expected corrupt container stderr to be permanent")
 	}

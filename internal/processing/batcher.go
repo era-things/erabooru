@@ -31,7 +31,8 @@ type FrameBatcher struct {
 
 func NewFrameBatcher(ctx context.Context, limiter *InferenceLimiter, maximum int, target time.Duration, prepare func([]byte) ([]float32, error), infer func([][]float32) ([][]float32, error)) *FrameBatcher {
 	maximum = max(1, maximum)
-	b := &FrameBatcher{ctx: ctx, prepare: prepare, requests: make(chan frameRequest, maximum), done: make(chan struct{})}
+	queueCap := max(16, maximum*4)
+	b := &FrameBatcher{ctx: ctx, prepare: prepare, requests: make(chan frameRequest, queueCap), done: make(chan struct{})}
 	go func() {
 		defer close(b.done)
 		b.run(limiter, maximum, target, infer)
@@ -134,7 +135,16 @@ func (b *FrameBatcher) run(limiter *InferenceLimiter, maximum int, target time.D
 			return
 		}
 		wait := time.Since(started)
-		// Requests may have been cancelled while waiting behind searches.
+		// Drain any additional frames that arrived while waiting behind searches or prior batches.
+	topup:
+		for len(batch) < limit {
+			select {
+			case next := <-b.requests:
+				batch = append(batch, next)
+			default:
+				break topup
+			}
+		}
 		batch = liveFrameRequests(batch)
 		if len(batch) == 0 {
 			release()
@@ -161,7 +171,7 @@ func (b *FrameBatcher) run(limiter *InferenceLimiter, maximum int, target time.D
 		}
 		if elapsed > target {
 			limit = max(1, len(batch)/2)
-		} else if err == nil && len(batch) == limit && elapsed < target/2 {
+		} else if err == nil && len(batch) == limit && elapsed < (target*3)/4 {
 			limit = min(maximum, limit+1)
 		}
 	}

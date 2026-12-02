@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 
 	"era/booru/internal/tagmodel"
@@ -43,6 +44,60 @@ func NewTagScorer(pool *pgxpool.Pool) *TagScorer {
 func bumpTagScorerRevisionTx(ctx context.Context, tx pgx.Tx) error {
 	_, err := tx.Exec(ctx, `UPDATE tag_scorer_state SET revision = revision + 1`)
 	return err
+}
+
+// ScanTagModelRow decodes one tag_statistics + tag_classifier row into tagmodel.TagInput.
+func ScanTagModelRow(row pgx.Row) (tagmodel.TagInput, error) {
+	var (
+		in           tagmodel.TagInput
+		posSum       *pgvector.Vector
+		negSum       *pgvector.Vector
+		weights      *pgvector.Vector
+		bias         *float64
+		modelVersion *int
+	)
+	if err := row.Scan(
+		&in.TagID, &in.Name, &posSum, &in.PositiveCount, &negSum, &in.NegativeCount,
+		&weights, &bias, &modelVersion,
+	); err != nil {
+		return tagmodel.TagInput{}, err
+	}
+	if posSum != nil {
+		in.PositiveSum = posSum.Slice()
+	}
+	if negSum != nil {
+		in.NegativeSum = negSum.Slice()
+	}
+	if weights != nil {
+		in.Weights = weights.Slice()
+	}
+	if bias != nil {
+		in.Bias = *bias
+	}
+	if modelVersion != nil {
+		in.ModelVersion = *modelVersion
+	}
+	return in, nil
+}
+
+// LoadTagModelInput loads statistics and classifier state for one tag and profile.
+func LoadTagModelInput(ctx context.Context, tx pgx.Tx, tag, profile string) (tagmodel.TagInput, bool, error) {
+	row := tx.QueryRow(ctx, `SELECT s.tag_id, t.name, s.positive_sum, s.positive_count, s.negative_sum, s.negative_count,
+       c.weights, c.bias, c.model_version
+FROM tag t
+JOIN tag_statistics s ON s.tag_id = t.id
+LEFT JOIN tag_classifier c ON c.tag_id = s.tag_id AND c.space_id = s.space_id AND c.profile = s.profile
+WHERE t.name = $1 AND t.name <> 'tagme'
+  AND s.space_id = $2 AND s.profile = $3 AND s.profile <> ''
+  AND s.positive_count > 0`, tag, DefaultEmbeddingSpace, profile)
+	in, err := ScanTagModelRow(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return tagmodel.TagInput{}, false, nil
+	}
+	if err != nil {
+		return tagmodel.TagInput{}, false, fmt.Errorf("tag review model: %w", err)
+	}
+	return in, true, nil
 }
 
 // Invalidate drops all cached profile scorers so subsequent calls reload from PostgreSQL.
@@ -181,20 +236,25 @@ func loadProfileScorerTx(ctx context.Context, pool *pgxpool.Pool, profile string
 	if err != nil {
 		return 0, nil, err
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(context.WithoutCancel(ctx))
 
 	var revision int64
 	if err := tx.QueryRow(ctx, `SELECT revision FROM tag_scorer_state`).Scan(&revision); err != nil {
 		return 0, nil, err
 	}
 
-	rows, err := tx.Query(ctx, `SELECT s.tag_id, t.name, s.positive_sum, s.positive_count, s.negative_sum, s.negative_count,
+	// Skip transferring positive_sum/negative_sum when a valid classifier supplies the scoring vector.
+	rows, err := tx.Query(ctx, `SELECT s.tag_id, t.name,
+       CASE WHEN c.model_version = $3 AND s.positive_count >= $4 AND c.weights IS NOT NULL THEN NULL ELSE s.positive_sum END,
+       s.positive_count,
+       CASE WHEN c.model_version = $3 AND s.positive_count >= $4 AND c.weights IS NOT NULL THEN NULL ELSE s.negative_sum END,
+       s.negative_count,
        c.weights, c.bias, c.model_version
 FROM tag_statistics s
 JOIN tag t ON t.id = s.tag_id
 LEFT JOIN tag_classifier c USING (tag_id, space_id, profile)
 WHERE s.space_id = $1 AND s.profile = $2 AND s.positive_count > 0 AND t.name <> 'tagme'`,
-		DefaultEmbeddingSpace, profile)
+		DefaultEmbeddingSpace, profile, tagmodel.Version, tagmodel.MinimumPositives)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -202,34 +262,9 @@ WHERE s.space_id = $1 AND s.profile = $2 AND s.positive_count > 0 AND t.name <> 
 
 	var inputs []tagmodel.TagInput
 	for rows.Next() {
-		var (
-			in           tagmodel.TagInput
-			posSum       *pgvector.Vector
-			negSum       *pgvector.Vector
-			weights      *pgvector.Vector
-			bias         *float64
-			modelVersion *int
-		)
-		if err := rows.Scan(
-			&in.TagID, &in.Name, &posSum, &in.PositiveCount, &negSum, &in.NegativeCount,
-			&weights, &bias, &modelVersion,
-		); err != nil {
+		in, err := ScanTagModelRow(rows)
+		if err != nil {
 			return 0, nil, err
-		}
-		if posSum != nil {
-			in.PositiveSum = posSum.Slice()
-		}
-		if negSum != nil {
-			in.NegativeSum = negSum.Slice()
-		}
-		if weights != nil {
-			in.Weights = weights.Slice()
-		}
-		if bias != nil {
-			in.Bias = *bias
-		}
-		if modelVersion != nil {
-			in.ModelVersion = *modelVersion
 		}
 		inputs = append(inputs, in)
 	}
@@ -249,84 +284,51 @@ func (s *TagScorer) RecommendTags(ctx context.Context, mediaID string) (TagRecom
 		return out, errors.New("tag scorer pool is nil")
 	}
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return out, err
-	}
-	defer tx.Rollback(ctx)
-
-	exists, err := MediaExists(ctx, tx, mediaID)
+	var (
+		exists      bool
+		negNames    []string
+		excludedIDs []int64
+		profile     *string
+		targetVec   *pgvector.HalfVector
+		rev         int64
+	)
+	err := s.pool.QueryRow(ctx, `SELECT
+ m.id IS NOT NULL,
+ COALESCE((SELECT ARRAY(
+  SELECT t.name FROM media_negative_tag n JOIN tag t ON t.id = n.tag_id
+  WHERE n.media_id = $1 AND t.name <> 'tagme' ORDER BY t.name
+ )), '{}'::text[]),
+ COALESCE((SELECT ARRAY(
+  SELECT tag_id FROM media_tag WHERE media_id = $1
+  UNION
+  SELECT n.tag_id FROM media_negative_tag n JOIN tag t ON t.id = n.tag_id
+  WHERE n.media_id = $1 AND t.name <> 'tagme'
+ )), '{}'::bigint[]),
+ e.profile,
+ e.value,
+ (SELECT revision FROM tag_scorer_state)
+FROM (SELECT $1::text AS id) req
+LEFT JOIN media m ON m.id = req.id
+LEFT JOIN media_embedding e ON e.media_id = m.id AND e.space_id = $2
+ AND e.status = 'ready' AND e.value IS NOT NULL`,
+		mediaID, DefaultEmbeddingSpace).Scan(&exists, &negNames, &excludedIDs, &profile, &targetVec, &rev)
 	if err != nil {
 		return out, err
 	}
 	if !exists {
 		return out, pgx.ErrNoRows
 	}
-
-	rows, err := tx.Query(ctx, `SELECT t.id, t.name FROM media_negative_tag n JOIN tag t ON t.id=n.tag_id WHERE n.media_id=$1 AND t.name<>'tagme' ORDER BY t.name`, mediaID)
-	if err != nil {
-		return out, err
-	}
-	excluded := make(map[int64]struct{})
-	for rows.Next() {
-		var tagID int64
-		var name string
-		if err := rows.Scan(&tagID, &name); err != nil {
-			rows.Close()
-			return out, err
-		}
-		excluded[tagID] = struct{}{}
-		out.Negative = append(out.Negative, name)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return out, err
-	}
-	rows.Close()
-
-	var profile string
-	var targetVec pgvector.Vector
-	err = tx.QueryRow(ctx, `SELECT profile, value::vector
-FROM media_embedding WHERE media_id=$1 AND space_id=$2 AND status='ready' AND value IS NOT NULL AND l2_norm(value)>0`,
-		mediaID, DefaultEmbeddingSpace).Scan(&profile, &targetVec)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return out, err
-	}
-	out.EmbeddingReady = err == nil
-
-	var rev int64
-	if out.EmbeddingReady && profile != "" {
-		tagRows, err := tx.Query(ctx, `SELECT tag_id FROM media_tag WHERE media_id=$1`, mediaID)
-		if err != nil {
-			return out, err
-		}
-		for tagRows.Next() {
-			var tagID int64
-			if err := tagRows.Scan(&tagID); err != nil {
-				tagRows.Close()
-				return out, err
-			}
-			excluded[tagID] = struct{}{}
-		}
-		if err := tagRows.Err(); err != nil {
-			tagRows.Close()
-			return out, err
-		}
-		tagRows.Close()
-
-		if err := tx.QueryRow(ctx, `SELECT revision FROM tag_scorer_state`).Scan(&rev); err != nil {
-			return out, err
-		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return out, err
-	}
-	if !out.EmbeddingReady || profile == "" {
+	out.Negative = negNames
+	out.EmbeddingReady = targetVec != nil
+	if !out.EmbeddingReady || profile == nil || *profile == "" {
 		return out, nil
 	}
 
-	scorer, err := s.loadProfileScorer(ctx, profile, rev)
+	excluded := make(map[int64]struct{}, len(excludedIDs))
+	for _, tagID := range excludedIDs {
+		excluded[tagID] = struct{}{}
+	}
+	scorer, err := s.loadProfileScorer(ctx, *profile, rev)
 	if err != nil {
 		return out, err
 	}

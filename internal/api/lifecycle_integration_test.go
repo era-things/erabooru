@@ -18,6 +18,7 @@ import (
 	"era/booru/internal/db"
 	"era/booru/internal/processing"
 	"era/booru/internal/queue"
+	"era/booru/internal/search"
 	"era/booru/internal/storage"
 	"era/booru/internal/workers/mediaworker"
 	"github.com/gin-gonic/gin"
@@ -56,7 +57,7 @@ func TestLifecycleRetryDeletionAndReupload(t *testing.T) {
 		t.Fatal(err)
 	}
 	router := gin.New()
-	RegisterMediaRoutes(router, pool, store, client, processing.NewInferenceLimiter(1), nil, false)
+	RegisterMediaRoutes(router, pool, store, client, nil, search.NewVectorStore(), processing.NewInferenceLimiter(1), nil, nil, 0, false)
 	RegisterAdminRoutes(router, pool, client, nil, config.MetadataImportLimits{})
 	request := func(method, path string, body []byte) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, bytes.NewReader(body))
@@ -173,11 +174,19 @@ func TestLifecycleRetryDeletionAndReupload(t *testing.T) {
 		progress.Media[0].ID != id || progress.Media[0].Status != "queued" || progress.Media[0].URL != "" {
 		t.Fatalf("pending upload progress: %d %s %v", ingestion.Code, ingestion.Body, err)
 	}
-	// Probe failure is retryable whether ffprobe is missing or rejects these bytes.
+	// Transient probe failure on attempt 1 transitions to retrying, then attempt 3 transitions to failed.
+	emptyPath := t.TempDir()
+	origPath := os.Getenv("PATH")
 	job := &river.Job[queue.ProcessArgs]{JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: 3}, Args: queue.ProcessArgs{Key: id, Generation: generation, ContentType: "video/mp4"}}
-	if err := process.Work(ctx, job); err == nil {
-		t.Fatal("invalid video accepted")
-	}
+	func() {
+		if err := os.Setenv("PATH", emptyPath); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Setenv("PATH", origPath)
+		if err := process.Work(ctx, job); err == nil {
+			t.Fatal("invalid video accepted")
+		}
+	}()
 	_, status, err = db.MediaLifecycle(ctx, pool, id)
 	if err != nil || status != "retrying" {
 		t.Fatalf("retrying: %s %v", status, err)
@@ -345,9 +354,9 @@ func TestLifecycleRetryDeletionAndReupload(t *testing.T) {
 	if immutableOrig.Code != http.StatusOK || immutableOrig.Header().Get("Cache-Control") != "private, max-age=31536000, immutable" {
 		t.Fatalf("immutable original: code=%d cc=%q", immutableOrig.Code, immutableOrig.Header().Get("Cache-Control"))
 	}
-	revalidatablePrev := request(http.MethodGet, "/files/previews/"+id+"?g="+readyGen, nil)
-	if revalidatablePrev.Code != http.StatusOK || revalidatablePrev.Header().Get("Cache-Control") != "no-cache" {
-		t.Fatalf("revalidatable preview: code=%d cc=%q", revalidatablePrev.Code, revalidatablePrev.Header().Get("Cache-Control"))
+	immutablePrev := request(http.MethodGet, "/files/previews/"+id+"?g="+readyGen, nil)
+	if immutablePrev.Code != http.StatusOK || immutablePrev.Header().Get("Cache-Control") != "private, max-age=31536000, immutable" {
+		t.Fatalf("immutable preview: code=%d cc=%q", immutablePrev.Code, immutablePrev.Header().Get("Cache-Control"))
 	}
 	noGenOrig := request(http.MethodGet, "/files/originals/"+id, nil)
 	if noGenOrig.Code != http.StatusOK || noGenOrig.Header().Get("Cache-Control") != "no-cache" {

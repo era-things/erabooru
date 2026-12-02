@@ -24,12 +24,27 @@ type MediaMetadata struct {
 
 // StreamMediaMetadata reads and scans one row at a time from a single SQL snapshot.
 func StreamMediaMetadata(ctx context.Context, pool *pgxpool.Pool, yield func(MediaMetadata) error) error {
-	rows, err := pool.Query(ctx, `SELECT m.id, m.original_name, m.uploaded_at,
- ARRAY(SELECT t.name FROM media_tag x JOIN tag t ON t.id=x.tag_id WHERE x.media_id=m.id ORDER BY t.name),
- ARRAY(SELECT t.name FROM media_negative_tag x JOIN tag t ON t.id=x.tag_id WHERE x.media_id=m.id ORDER BY t.name),
- ARRAY(SELECT name FROM media_date WHERE media_id=m.id ORDER BY name),
- ARRAY(SELECT value FROM media_date WHERE media_id=m.id ORDER BY name)
-FROM media m ORDER BY m.id`)
+	rows, err := pool.Query(ctx, `WITH pos AS (
+ SELECT mt.media_id, array_agg(t.name ORDER BY t.name) AS tags
+ FROM media_tag mt JOIN tag t ON t.id = mt.tag_id
+ GROUP BY mt.media_id
+), neg AS (
+ SELECT mn.media_id, array_agg(t.name ORDER BY t.name) AS tags
+ FROM media_negative_tag mn JOIN tag t ON t.id = mn.tag_id
+ GROUP BY mn.media_id
+), dates AS (
+ SELECT media_id, array_agg(name ORDER BY name) AS names, array_agg(value ORDER BY name) AS values
+ FROM media_date
+ GROUP BY media_id
+)
+SELECT m.id, m.original_name, m.uploaded_at,
+ COALESCE(p.tags, '{}'), COALESCE(n.tags, '{}'),
+ COALESCE(d.names, '{}'), COALESCE(d.values, '{}')
+FROM media m
+LEFT JOIN pos p ON p.media_id = m.id
+LEFT JOIN neg n ON n.media_id = m.id
+LEFT JOIN dates d ON d.media_id = m.id
+ORDER BY m.id`)
 	if err != nil {
 		return err
 	}
@@ -102,35 +117,27 @@ func RestoreMediaMetadataBatch(ctx context.Context, pool *pgxpool.Pool, items []
 	}
 	patches := mergeMetadata(items)
 	ids := slices.Sorted(maps.Keys(patches))
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback(context.WithoutCancel(ctx))
-	if err := LockMediaBatchTx(ctx, tx, ids); err != nil {
-		return 0, err
-	}
-	rows, err := tx.Query(ctx, `SELECT id FROM media WHERE id=ANY($1)`, ids)
-	if err != nil {
-		return 0, err
-	}
-	ids, err = pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil || len(ids) == 0 {
-		return 0, err
-	}
 	var restored int
-	for _, id := range ids {
-		restored += patches[id].records
-	}
-	if err := trackMediaTagChangesTx(ctx, tx, ids, func() error {
-		return applyMetadataPatches(ctx, tx, ids, patches)
-	}); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return 0, err
-	}
-	return restored, nil
+	err := WithTx(ctx, pool, func(tx pgx.Tx) error {
+		if err := LockMediaBatchTx(ctx, tx, ids); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT id FROM media WHERE id=ANY($1)`, ids)
+		if err != nil {
+			return err
+		}
+		matched, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil || len(matched) == 0 {
+			return err
+		}
+		for _, id := range matched {
+			restored += patches[id].records
+		}
+		return trackMediaTagChangesTx(ctx, tx, matched, func() error {
+			return applyMetadataPatches(ctx, tx, matched, patches)
+		})
+	})
+	return restored, err
 }
 
 type mediaTagLinks struct {

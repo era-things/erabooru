@@ -14,12 +14,12 @@ import (
 )
 
 // RegisterSettingsRoutes exposes endpoints for managing global settings.
-func RegisterSettingsRoutes(r *gin.Engine, pool *pgxpool.Pool) {
+func RegisterSettingsRoutes(r *gin.Engine, pool *pgxpool.Pool, filterCache *HiddenFilterCache) {
 	group := r.Group("/api/settings")
 	group.GET("/hidden-tags", listHiddenTagFiltersHandler(pool))
 	group.POST("/hidden-tags", createHiddenTagFilterHandler(pool))
-	group.POST("/hidden-tags/:id/select", selectHiddenTagFilterHandler(pool))
-	group.DELETE("/hidden-tags/:id", deleteHiddenTagFilterHandler(pool))
+	group.POST("/hidden-tags/:id/select", selectHiddenTagFilterHandler(pool, filterCache))
+	group.DELETE("/hidden-tags/:id", deleteHiddenTagFilterHandler(pool, filterCache))
 }
 
 func listHiddenTagFiltersHandler(pool *pgxpool.Pool) gin.HandlerFunc {
@@ -94,7 +94,7 @@ func createHiddenTagFilterHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 	}
 }
 
-func selectHiddenTagFilterHandler(pool *pgxpool.Pool) gin.HandlerFunc {
+func selectHiddenTagFilterHandler(pool *pgxpool.Pool, filterCache *HiddenFilterCache) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id, err := strconv.Atoi(c.Param("id"))
 		if err != nil || id <= 0 {
@@ -106,15 +106,14 @@ func selectHiddenTagFilterHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 				c.AbortWithStatus(http.StatusNotFound)
 				return
 			}
-			log.Printf("select hidden filter %d: %v", id, err)
-			c.AbortWithStatus(http.StatusInternalServerError)
+			abortInternalError(c, "select hidden filter", err)
 			return
 		}
+		filterCache.invalidate()
 
 		active, err := db.ActiveHiddenTagFilter(c.Request.Context(), pool)
 		if err != nil {
-			log.Printf("read active hidden filter: %v", err)
-			c.AbortWithStatus(http.StatusInternalServerError)
+			abortInternalError(c, "read active hidden filter", err)
 			return
 		}
 
@@ -127,7 +126,7 @@ func selectHiddenTagFilterHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 	}
 }
 
-func deleteHiddenTagFilterHandler(pool *pgxpool.Pool) gin.HandlerFunc {
+func deleteHiddenTagFilterHandler(pool *pgxpool.Pool, filterCache *HiddenFilterCache) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id, err := strconv.Atoi(c.Param("id"))
 		if err != nil || id <= 0 {
@@ -139,10 +138,10 @@ func deleteHiddenTagFilterHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 				return
 			}
-			log.Printf("delete hidden filter %d: %v", id, err)
-			c.AbortWithStatus(http.StatusInternalServerError)
+			abortInternalError(c, "delete hidden filter", err)
 			return
 		}
+		filterCache.invalidate()
 		c.Status(http.StatusNoContent)
 	}
 }

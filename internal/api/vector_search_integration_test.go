@@ -12,6 +12,7 @@ import (
 
 	"era/booru/internal/config"
 	"era/booru/internal/db"
+	"era/booru/internal/search"
 	"github.com/gin-gonic/gin"
 	pgvector "github.com/pgvector/pgvector-go"
 )
@@ -75,7 +76,7 @@ func TestPreviewsMediaVectorProfileIsolation(t *testing.T) {
 	_ = seed("diffdim", prefix+"-model-c", []float32{1, 0, 0, 0, 0, 0, 0, 0})
 
 	r := gin.New()
-	r.GET("/api/media/previews", listPreviewsHandler(pool, nil, nil))
+	r.GET("/api/media/previews", listPreviewsHandler(pool, search.NewVectorStore(), nil, nil, nil, nil))
 
 	res := httptest.NewRecorder()
 	r.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/media/previews?q="+tag+"&vector_q=media:"+sourceID, nil))

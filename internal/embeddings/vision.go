@@ -3,10 +3,10 @@
 package embed
 
 import (
-	"era/booru/internal/processing"
 	"fmt"
 	"math"
 
+	"era/booru/internal/processing"
 	ort "github.com/yalue/onnxruntime_go"
 )
 
@@ -33,65 +33,70 @@ func l2(v []float32) {
 }
 
 // VisionEmbeddingsRGB24 embeds frames prepared at the model's resolved input size.
-func VisionEmbeddingsRGB24(frames [][]byte) ([][]float32, error) {
-	if !Ready() {
+func (e *Engine) VisionEmbeddingsRGB24(frames [][]byte) ([][]float32, error) {
+	if !e.Ready() {
 		return nil, ErrInitializing
 	}
 	normalized := make([][]float32, len(frames))
 	for i, frame := range frames {
-		tensor, err := NormalizeVisionFrame(frame)
+		tensor, err := e.NormalizeVisionFrame(frame)
 		if err != nil {
 			return nil, err
 		}
 		normalized[i] = tensor
 	}
-	return VisionEmbeddingsNormalized(normalized)
+	return e.VisionEmbeddingsNormalized(normalized)
 }
 
 // NormalizeVisionFrame converts an RGB24 frame into a planar model tensor outside inference admission.
-func NormalizeVisionFrame(raw []byte) ([]float32, error) {
-	if !Ready() {
+func (e *Engine) NormalizeVisionFrame(raw []byte) ([]float32, error) {
+	if !e.Ready() {
 		return nil, ErrInitializing
 	}
-	return normalizeRGB24(raw, InputSpatialSize())
+	return normalizeRGB24(raw, e.InputSpatialSize())
 }
 
 // VisionEmbeddingsNormalized runs the vision model over pre-normalized CHW float32 frames.
-func VisionEmbeddingsNormalized(frames [][]float32) ([][]float32, error) {
-	if !Ready() {
+func (e *Engine) VisionEmbeddingsNormalized(frames [][]float32) ([][]float32, error) {
+	if !e.Ready() {
 		return nil, ErrInitializing
 	}
-	modelMu.RLock()
-	defer modelMu.RUnlock()
-	if !Ready() {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if !e.Ready() {
 		return nil, ErrInitializing
 	}
 	if len(frames) == 0 {
 		return nil, fmt.Errorf("vision embedding batch is empty")
 	}
-	size := InputSpatialSize()
+	size := e.InputSpatialSize()
 	if size <= 0 {
 		return nil, processing.PermanentMedia(fmt.Errorf("invalid vision input size %d", size))
 	}
 	frameElems := 3 * size * size
-	pixels := make([]float32, len(frames)*frameElems)
+	totalElems := len(frames) * frameElems
+	pixels := e.borrowPixels(totalElems)
+	defer e.releasePixels(pixels)
 	for i, frame := range frames {
 		if len(frame) != frameElems {
 			return nil, processing.PermanentMedia(fmt.Errorf("unexpected normalized tensor length %d (expected %d)", len(frame), frameElems))
 		}
 		copy(pixels[i*frameElems:(i+1)*frameElems], frame)
 	}
-	return runVisionModelBatch(pixels, size, len(frames))
+	return e.runVisionModelBatch(pixels, size, len(frames))
 }
 
-// PrepareImage performs the existing model preprocessing outside inference admission.
-func PrepareImage(buf []byte, S int) ([]byte, error) {
-	return processing.ThumbnailSquareRGB24(buf, S)
+func (e *Engine) borrowPixels(n int) []float32 {
+	if pooled, ok := e.pixelPool.Get().([]float32); ok && cap(pooled) >= n {
+		return pooled[:n]
+	}
+	return make([]float32, n)
 }
 
-// PrepareImageFile reads and crops an image file directly via libvips.
-func PrepareImageFile(path string, S int) ([]byte, error) {
-	return processing.ThumbnailSquareRGB24File(path, S)
+func (e *Engine) releasePixels(buf []float32) {
+	if buf != nil {
+		e.pixelPool.Put(buf[:0])
+	}
 }
 
 func writeNormalizedRGB24(dst []float32, raw []byte, S int) error {
@@ -126,7 +131,7 @@ func normalizeRGB24(raw []byte, S int) ([]float32, error) {
 	return pix, nil
 }
 
-func runVisionModelBatch(pix []float32, S, batch int) ([][]float32, error) {
+func (e *Engine) runVisionModelBatch(pix []float32, S, batch int) ([][]float32, error) {
 	if S <= 0 {
 		return nil, processing.PermanentMedia(fmt.Errorf("invalid vision input size %d", S))
 	}
@@ -140,16 +145,13 @@ func runVisionModelBatch(pix []float32, S, batch int) ([][]float32, error) {
 	}
 	defer in.Destroy()
 
-	sess := dynSess
+	sess := e.dynSess
 	if sess == nil {
 		return nil, fmt.Errorf("vision session not initialised")
 	}
 
 	outputs := []ort.Value{nil}
-	if err := sess.Run(
-		[]ort.Value{in},
-		outputs,
-	); err != nil {
+	if err := sess.Run([]ort.Value{in}, outputs); err != nil {
 		return nil, fmt.Errorf("failed to run ONNX model: %w", err)
 	}
 
@@ -162,15 +164,11 @@ func runVisionModelBatch(pix []float32, S, batch int) ([][]float32, error) {
 	data := out.GetData()
 	shape := out.GetShape()
 
-	if len(shape) < 2 {
-		return nil, fmt.Errorf("unexpected embedding rank %d", len(shape))
+	if len(shape) != 2 {
+		return nil, fmt.Errorf("unsupported embedding rank %d", len(shape))
 	}
 	if int(shape[0]) != batch {
 		return nil, fmt.Errorf("unexpected batch dimension %d", shape[0])
-	}
-
-	if len(shape) != 2 {
-		return nil, fmt.Errorf("unsupported embedding rank %d", len(shape))
 	}
 	dim := int(shape[1])
 	if len(data) != batch*dim {

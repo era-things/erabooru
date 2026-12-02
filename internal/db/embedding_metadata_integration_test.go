@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"math"
 	"testing"
 
@@ -48,7 +49,6 @@ func TestEmbeddingVectorStorageAndNormalization(t *testing.T) {
 	}{
 		{"test-profile-4", 4, 3, 4, 1},
 		{"test-profile-1152", 1152, 0, 2, 1},
-		{"test-profile-768", 768, 0, 0, 0},
 	} {
 		if _, err := pool.Exec(ctx, `UPDATE media_embedding SET status='queued' WHERE media_id=$1`, id); err != nil {
 			t.Fatal(err)
@@ -58,6 +58,15 @@ func TestEmbeddingVectorStorageAndNormalization(t *testing.T) {
 		}
 		check(&example.dims, &example.norm)
 	}
+
+	// Zero-norm vectors must be rejected at write time without modifying stored vectors.
+	if _, err := pool.Exec(ctx, `UPDATE media_embedding SET status='queued', value=NULL WHERE media_id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := CompleteEmbedding(ctx, pool, id, "generation", DefaultEmbeddingSpace, vecOf(768, 0, 0), "test-profile-768"); !errors.Is(err, ErrInvalidEmbedding) {
+		t.Fatalf("expected ErrInvalidEmbedding for zero vector, got %v", err)
+	}
+	check(nil, nil)
 
 	// One profile must reject mismatched vector widths at write time.
 	if _, err := pool.Exec(ctx, `UPDATE media_embedding SET status='queued' WHERE media_id=$1`, id); err != nil {
