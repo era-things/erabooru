@@ -15,7 +15,7 @@ From a user perspective, Erabooru works like a personal "booru" site. You upload
 - **Disposable pgvector PostgreSQL** for integration tests
 
 ### Frontend stack
-- **SvelteKit 5** with rune syntax
+- **Svelte 5** (with rune syntax) and **SvelteKit 3**
 - **TypeScript**
 - **Vite** bundler
 - **Prettier** and **ESLint** for formatting
@@ -24,15 +24,17 @@ From a user perspective, Erabooru works like a personal "booru" site. You upload
 Related instructions for the `web/` directory (including the rune cheatsheet) live in [`web/AGENTS.md`](web/AGENTS.md).
 
 ## Repository layout
-- `cmd/` – application and health-check binaries
+- `cmd/` – application server entrypoint (`cmd/server`)
 - `internal/` – application packages
 - `web/` – SvelteKit frontend
+- `docs/` – operational and API documentation
 
 ## Common tasks
 - `make prepare` – install Node packages and download Go modules
 - `make dev` – start backend and frontend with hot reload
 - `make prod` – build and run the full stack
-- `go vet ./...` – run static analysis on Go code
-- `go test ./...` – run unit tests (integration tests live under `internal/integration`)
+- `make vet` / `go vet ./cmd/... ./internal/...` – run static analysis on Go code (add `-tags=embeddings` with `CGO_ENABLED=1` when checking ONNX embedding code)
+- `make test` / `go test ./cmd/... ./internal/...` – run unit tests
+- `make integration-test` – run the full Go suite against a disposable pgvector PostgreSQL container (integration tests live in `internal/integration` and `*_integration_test.go` files under `internal/api`, `internal/db`, and `internal/search`)
 
-Before submitting changes that touch Go code, run `go vet ./...` and `go test ./...`. For frontend changes see the lint instructions in `web/AGENTS.md`.
+Before submitting changes that touch Go code, run `go vet ./...` and `go test ./...`. For frontend changes see the instructions in `web/AGENTS.md`.

@@ -46,7 +46,7 @@ These instructions apply to all files in the `web/` directory.
 
 ## `Runed` library
 
-This project have Runed installed. Runed is handy library with rune-based helper functions. Here is names of those function, whole descriptions can be found [here](https://runed.dev/docs)
+This project has Runed installed, providing rune-based helper functions. Below are the available exports; full documentation can be found [here](https://runed.dev/docs).
 
 #### ELEMENTS
 
@@ -99,6 +99,6 @@ This project have Runed installed. Runed is handy library with rune-based helper
 
 - `IsMounted`
 
-## Formatting
+## Formatting and checks
 
-Run `npm run lint` inside this folder before committing frontend changes to ensure Prettier and ESLint pass.
+Run `npm run lint` inside this folder before committing frontend changes to ensure Prettier and ESLint pass. You can also run `npm run check` (`svelte-check`) and `npm run test` (Vitest) to verify types and unit tests.

@@ -3,17 +3,17 @@
 This repository contains a Go backend with a SvelteKit frontend. During development you can run the UI with the Vite dev server for hot reloading while using the existing backend services. PostgreSQL is the source of truth for metadata, tag search, vector search, and background jobs.
 
 ## Easiest way to run
-You will need Docker and env that can run curl (It can be ran on Windows from git bash)
+You will need Docker and an environment that can run `curl` (on Windows, Git Bash works):
 Run `curl -fsSL https://raw.githubusercontent.com/era-things/erabooru/main/deploy/quickstart.sh | bash`
-* It will use quickstart script from deploy/quistart.sh
-* It will use `docker-compose.pull.yml` to run everything from pre-built containers
+* It uses the quickstart script at `deploy/quickstart.sh`
+* It uses `docker-compose.pull.yml` to run everything from pre-built containers
 
 ## DEV Prerequisites
-- Linux or WSL2 with networkingMode=mirrored
+- Linux, Windows, or WSL2 (with `networkingMode=mirrored` when running Docker/services across WSL2)
 - Docker
 - Go
 - Node.js and npm
-- make
+- make (on systems without Windows `powershell.exe`, pass `POWERSHELL=pwsh` to targets such as `make setup-env` or `make integration-test`)
 
 ## Source init
 Run `make prepare` after cloning to install frontend and Go dependencies.
@@ -21,11 +21,11 @@ Run `make prepare` after cloning to install frontend and Go dependencies.
 ## DEV launch
 Run `make dev` to build the backend and start the Vite development server with hot reload.
 
-* It will create .env file out of .env.example if there is none, you can redact it if needed
-* It will launch an additional helper container to inspect PostgreSQL
-* The UI and live reload will be available at `http://localhost` through Caddy. Vite stays inside Docker, so other projects can use host port 5173.
+* It creates a `.env` file from `.env.example` if none exists; you can edit it if needed.
+* It launches an additional helper container (`pgweb` on port `8081`) to inspect PostgreSQL.
+* The UI and live reload are available at `http://localhost` through Caddy. Vite stays inside Docker, so other projects can use host port `5173`.
 
-Use `make dev-watch` to also rebuild and restart the Go backend when its source or build inputs change.
+Use `make dev-watch` to also rebuild and restart the Go backend when its source or build inputs change, or `make gpudev` for CUDA 12 GPU development.
 
 Development dependencies are installed into a Docker volume and refreshed only when
 `package-lock.json` changes. Caddy remains the development proxy so request paths match production.
@@ -43,23 +43,23 @@ profile IDs, and schedules classifier refits. If an old embedding has an
 invalid width or norm, **Settings → Repair media processing** can regenerate it.
 
 ## Prod source launch
-Run `make prod`
-* It will create .env file out of .env.example if there is none, you can redact it if needed
-* It will build everything and launch in a way it supposed to be used
+Run `make prod` (or `make prod-pull` to run pre-built images):
+* It builds and launches the production stack (`caddy`, `db`, `app`). Make sure `.env` exists beforehand (e.g. copy `.env.example` or run `make setup-env`) and edit it if needed.
 
 ## Embedding models
-Erabooru no longer ships ONNX model binaries in the repository. The application
-downloads the required weights on startup using the settings below:
+Erabooru downloads the required ONNX model weights on startup unless `MODEL_DIR` points to an existing local directory:
 
 | Variable | Description | Default |
 | --- | --- | --- |
+| `MODEL_DIR` | Optional local model directory; skips downloading when set | *(empty)* |
 | `MODEL_CACHE_DIR` | Directory for cached models (mount this as a persistent volume in Docker) | `/cache/models` |
 | `MODEL_NAME` | Sub-directory inside the cache | `Siglip2_FP16` |
 | `MODEL_REPOSITORY` | Hugging Face repository or a full base URL | `onnx-community/siglip2-base-patch16-224-ONNX` |
 | `MODEL_REVISION` | Hugging Face revision/branch to resolve | `main` |
 | `MODEL_FILES` | Optional override for the files to download (`local|remote|sha`, comma separated) | *(built-in defaults)* |
 
-Media processing uses separate concurrency controls:
+## Server and pipeline configuration
+Media processing and server runtime behavior can be tuned with these environment variables:
 
 | Variable | Description | Default |
 | --- | --- | --- |
@@ -75,6 +75,9 @@ Media processing uses separate concurrency controls:
 | `VECTOR_SEARCH_CACHE` | Use an in-memory vector cache for similarity search and tag review | `false` |
 | `EMBEDDING_BATCH_SIZE` | Maximum shared image/video inference batch | `4` |
 | `EMBEDDING_BATCH_TARGET_MS` | Adaptive batch execution target, not a hard deadline | `150` |
+| `METADATA_IMPORT_COMPRESSED_MIB` | Maximum compressed metadata archive size in MiB for `POST /api/admin/import-tags` | `64` |
+| `METADATA_IMPORT_EXPANDED_MIB` | Maximum expanded metadata archive size in MiB for `POST /api/admin/import-tags` | `512` |
+| `DEV_MODE` | Disable immutable file cache headers during local development | `false` |
 
 Text searches take priority over background embeddings. New background inference
 waits while searches are queued or running. With inference concurrency above one,
@@ -98,7 +101,7 @@ whole clip. The number of sampled frames and normalized averaging stay unchanged
 sampled timestamps differ slightly between the two strategies. Seeking performance
 depends on codec, keyframe spacing and storage. All FFmpeg frame extraction and
 preview jobs share the decode limit. Browser uploads use three concurrent requests
-and an independent sequential preview queue.
+and poll `/api/media/ingestion` until server-side preview generation completes.
 
 Start conservatively on an N100: the defaults use one decoder thread per process,
 one libvips thread per operation, and at most three ONNX threads per session,
@@ -140,16 +143,18 @@ The server stores the basename verbatim as `original_name`, including Unicode an
 ### Importing media with locally computed embeddings (API only)
 
 `GET /api/embeddings/profile` returns the active embedding profile: `id`,
-`dimensions` (768), `image_size`, SHA-256 hashes of the vision/text models and
-tokenizer, and preprocessing / aggregation identifiers. The ID fingerprints the
-actual loaded files and the processing contract, rather than a mutable model
-repository name. Both endpoints return 503 if no embedding model is loaded.
+`dimensions` (`768` for the default SigLIP2 model), `image_size`, SHA-256 hashes
+of the vision/text models and tokenizer, and preprocessing / aggregation
+identifiers. The ID fingerprints the actual loaded files and the processing
+contract, rather than a mutable model repository name. Both
+`GET /api/embeddings/profile` and `POST /api/media/import` return 503 if no
+embedding model is loaded.
 
 `POST /api/media/import` accepts a streaming `multipart/form-data` body with
 **exactly two parts in this order**:
 
 1. `embedding`: one JSON document, at most 64 KiB:
-   `{"profile":"<id from the profile endpoint>","vector":[<768 numbers>]}`.
+   `{"profile":"<id from the profile endpoint>","vector":[<profile dimensions numbers>]}`.
 2. `file`: the original image or video, with an `image/*` or `video/*` part
    Content-Type. Its original filename is required and saved as `original_name`; it is not used as a storage path.
 
@@ -163,16 +168,18 @@ curl --fail-with-body http://localhost/api/media/import \
 # For a video, use: -F 'file=@video.mp4;type=video/mp4'
 ```
 
-The vector must contain 768 finite numbers with a nonzero norm; the server L2
-normalizes it before storing it. Profile mismatches return 409. Invalid metadata
+The vector must contain the number of finite numbers advertised by the active
+profile's `dimensions` field with a nonzero norm; the server L2 normalizes it
+before storing it. Profile mismatches return 409. Invalid metadata
 returns 422; malformed multipart requests / extra parts return 400. The server
 checks metadata before streaming the media to disk, without buffering the whole
 image/video in memory.
 
 Use the same model weights and preprocessing on the GPU machine. For images,
-match preview generation and `PrepareImage` in `internal/embeddings/vision.go`:
-center-cropped RGB input at the advertised size, black alpha flattening and
-normalization to [-1, 1]. For video, supply **one final vector**, obtained by L2
+match preview generation and `PrepareImage` in `internal/embeddings/initialize.go`
+(backed by `internal/processing/vips.go`) plus normalization in
+`internal/embeddings/vision.go`: center-cropped RGB input at the advertised size,
+black alpha flattening and normalization to [-1, 1]. For video, supply **one final vector**, obtained by L2
 normalizing each sampled frame embedding, averaging those vectors, then L2
 normalizing the mean. Match frame selection / letterboxing in
 `internal/workers/embedworker/image_embed_worker.go`. The uploader is responsible
@@ -192,4 +199,11 @@ embeddings on the server. The frontend does not expose the import endpoint.
 
 `make prod` builds the CPU application. `make prod-gpu` uses the CUDA 12 application
 override and requests all available NVIDIA GPUs. Prebuilt quickstart images use the CPU variant.
+
+## Further documentation
+
+- [Media lifecycle and recovery](docs/media-lifecycle.md)
+- [User metadata export and import](docs/metadata-export.md)
+- [Tag recommendations](docs/tag-recommendations.md)
+- [Checking media before uploading](docs/upload-existence.md)
 
