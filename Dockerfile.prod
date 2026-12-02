@@ -1,7 +1,7 @@
 # ---------- common build args ----------
 ARG ONNXRUNTIME_VERSION=1.31.1
-ARG LIBVIPS_VERSION=8.17.2
-ARG GO_VERSION=1.25.0
+ARG LIBVIPS_VERSION=8.18.8
+ARG GO_VERSION=1.26.11
 
 # ---------- UI assets ----------
 FROM node:20-bookworm AS ui-build
@@ -12,7 +12,7 @@ COPY web .
 RUN npm run build
 
 # ---------- CPU builder ----------
-FROM golang:1.25-bookworm AS cpu-builder
+FROM golang:1.26-bookworm AS cpu-builder
 ARG TARGETARCH
 ARG ONNXRUNTIME_VERSION
 ARG LIBVIPS_VERSION
