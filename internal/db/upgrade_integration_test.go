@@ -218,7 +218,7 @@ WHERE a1.attrelid = 'media_embedding'::regclass AND a1.attname = 'value'
 	}
 }
 
-func TestMigrateFromV10ToV11PreservesVectors(t *testing.T) {
+func TestMigrateFromV10ToV12PreservesVectors(t *testing.T) {
 	dsn := os.Getenv("TEST_DATABASE_DSN")
 	if dsn == "" {
 		t.Skip("set TEST_DATABASE_DSN to an isolated test database")
@@ -312,6 +312,19 @@ CREATE TABLE tag_classifier (
 	PRIMARY KEY (tag_id, space_id, profile)
 );
 CREATE TABLE classifier_pool_dirty (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton));
+CREATE FUNCTION mark_classifier_pool_dirty() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF TG_OP <> 'INSERT' AND OLD.space_id = 'vision' AND OLD.status = 'ready' AND OLD.profile <> '' THEN
+		INSERT INTO classifier_pool_dirty DEFAULT VALUES ON CONFLICT DO NOTHING;
+	END IF;
+	IF TG_OP <> 'DELETE' AND NEW.space_id = 'vision' AND NEW.status = 'ready' AND NEW.profile <> '' THEN
+		INSERT INTO classifier_pool_dirty DEFAULT VALUES ON CONFLICT DO NOTHING;
+	END IF;
+	RETURN NULL;
+END $$;
+CREATE TRIGGER classifier_pool_changed
+	AFTER INSERT OR DELETE OR UPDATE OF status, value, profile ON media_embedding
+	FOR EACH ROW EXECUTE FUNCTION mark_classifier_pool_dirty();
 CREATE TABLE dirty_tag_statistics (tag_id bigint NOT NULL REFERENCES tag(id) ON DELETE CASCADE, space_id text NOT NULL REFERENCES embedding_space(id), profile text NOT NULL, revision bigint NOT NULL DEFAULT 1, PRIMARY KEY (tag_id, space_id, profile));
 `); err != nil {
 		t.Fatal(err)
@@ -367,7 +380,7 @@ WHERE a1.attrelid = 'media_embedding'::regclass AND a1.attname = 'value'
 		t.Fatal(err)
 	}
 	if version != currentSchemaVersion || hnswIndex != nil || valueType != "halfvec" || weightsType != "vector" || registeredDims != 768 {
-		t.Fatalf("unexpected v11 state: version=%d hnsw=%v value=%q weights=%q profileDims=%d", version, hnswIndex, valueType, weightsType, registeredDims)
+		t.Fatalf("unexpected v12 state: version=%d hnsw=%v value=%q weights=%q profileDims=%d", version, hnswIndex, valueType, weightsType, registeredDims)
 	}
 
 	stored, _, profile, err := GetMediaVector(ctx, upgraded, "m-tagged", DefaultEmbeddingSpace)
@@ -382,6 +395,17 @@ WHERE a1.attrelid = 'media_embedding'::regclass AND a1.attname = 'value'
 	recs, err := RecommendTags(ctx, upgraded, "m-target")
 	if err != nil || !recs.EmbeddingReady || len(recs.LowEvidence) != 1 || recs.LowEvidence[0].Name != "v10-tag" {
 		t.Fatalf("unexpected recommendations on upgraded v10 data: %+v err=%v", recs, err)
+	}
+
+	if _, err := upgraded.Exec(ctx, `DELETE FROM classifier_pool_dirty`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := upgraded.Exec(ctx, `UPDATE media_embedding SET value = value WHERE media_id='m-target'`); err != nil {
+		t.Fatal(err)
+	}
+	var poolDirty bool
+	if err := upgraded.QueryRow(ctx, `SELECT EXISTS (SELECT FROM classifier_pool_dirty)`).Scan(&poolDirty); err != nil || !poolDirty {
+		t.Fatalf("updating an embedding after upgrade should mark the classifier pool dirty: dirty=%v err=%v", poolDirty, err)
 	}
 
 	// New profiles with different widths now work alongside preserved 768-D v10 profiles.
