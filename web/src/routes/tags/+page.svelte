@@ -7,7 +7,7 @@
 	import type { TagFeedbackAction } from '$lib/api';
 	import type { TagCount, MediaItem } from '$lib/types/media';
 	import type { TagReviewResponse } from '$lib/api';
-	import { createRequest } from '$lib/utils/request.svelte';
+	import { createCursorFeed } from '$lib/utils/cursorFeed.svelte';
 	import { mediaBorderClass } from '$lib/utils/media_utils';
 	import { createScrollSnapshot } from '$lib/utils/scrollSnapshot';
 
@@ -16,16 +16,17 @@
 	let tags: TagCount[] = $state([]);
 	let active = $state('');
 	let representatives: MediaItem[] = $state([]);
-	let media: MediaItem[] = $state([]);
 	let selected: string[] = $state([]);
-	let nextCursor = $state('');
-	const request = createRequest<TagReviewResponse>();
-	const loading = $derived(request.loading);
+	const feed = createCursorFeed<MediaItem, TagReviewResponse>((data) => ({
+		items: data.media,
+		nextCursor: data.next_cursor
+	}));
+	const media = $derived(feed.items);
+	const nextCursor = $derived(feed.nextCursor);
+	const loading = $derived(feed.loading);
 	let saving = $state(false);
 	let feedbackError = $state('');
-	const error = $derived(
-		feedbackError || (request.error ? 'Could not load media. Try again.' : '')
-	);
+	const error = $derived(feedbackError || (feed.error ? 'Could not load media. Try again.' : ''));
 	let tagsError = $state('');
 	let notice = $state('');
 
@@ -45,19 +46,24 @@
 			if (saving) return false;
 			const tag = page.url.searchParams.get('tag') ?? '';
 			if (saved.active !== (disabledTags.has(tag) ? '' : tag)) return false;
-			request.cancel();
-			({ tags, active, representatives, media, selected, nextCursor, notice, feedbackError } =
-				saved);
+			({ tags, active, representatives, selected, notice, feedbackError } = saved);
+			feed.restore(saved.media, saved.nextCursor);
 			return true;
 		}
 	);
 
-	onMount(async () => {
-		try {
-			tags = await fetchTags();
-		} catch {
-			tagsError = 'Could not load tags. Reload the page to try again.';
-		}
+	onMount(() => {
+		const controller = new AbortController();
+		void fetchTags(controller.signal)
+			.then((loaded) => {
+				if (!controller.signal.aborted) tags = loaded;
+			})
+			.catch(() => {
+				if (!controller.signal.aborted) {
+					tagsError = 'Could not load tags. Reload the page to try again.';
+				}
+			});
+		return () => controller.abort();
 	});
 	$effect(() => {
 		const tag = page.url.searchParams.get('tag') ?? '';
@@ -82,27 +88,20 @@
 		active = tag;
 		feedbackError = '';
 		if (!more) {
-			media = [];
 			representatives = [];
 			selected = [];
-			nextCursor = '';
 			notice = '';
 		}
 		if (!tag) {
-			request.cancel();
+			feed.reset();
 			return;
 		}
-		return request.run(
-			(signal) => fetchTagReview(tag, more ? nextCursor : '', signal),
-			(data) => {
-				if (!more) representatives = data.representatives;
-				const existing = new Set(media.map((item) => item.id));
-				media = more
-					? [...media, ...data.media.filter((item) => !existing.has(item.id))]
-					: data.media;
-				nextCursor = data.next_cursor;
+		return feed.load((cursor, signal) => fetchTagReview(tag, cursor, signal), {
+			append: more,
+			onSuccess: (data, append) => {
+				if (!append) representatives = data.representatives;
 			}
-		);
+		});
 	}
 
 	function toggle(id: string) {
@@ -113,7 +112,7 @@
 		if (saving || loading || !selected.length) return;
 		saving = true;
 		feedbackError = '';
-		request.clearError();
+		feed.clearError();
 		notice = '';
 		const ids = [...selected];
 		const tagName = active;
@@ -139,7 +138,7 @@
 		} catch {
 			// Selections without a confirmed outcome remain available for retry.
 		} finally {
-			media = media.filter((item) => !succeeded.has(item.id) && !missing.has(item.id));
+			feed.filterItems((item) => !succeeded.has(item.id) && !missing.has(item.id));
 			selected = selected.filter((id) => !succeeded.has(id) && !missing.has(id));
 			if (countChange) {
 				tags = tags.map((tag) =>

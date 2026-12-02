@@ -3,6 +3,7 @@ package mediaworker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/jpeg"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"era/booru/internal/processing"
+	"era/booru/internal/queue"
 	"golang.org/x/image/bmp"
 	"golang.org/x/image/tiff"
 )
@@ -152,6 +154,41 @@ func TestDetectVideoFormat(t *testing.T) {
 	for _, tc := range tests {
 		if got := detectVideoFormat(tc.formatName, tc.header); got != tc.want {
 			t.Errorf("detectVideoFormat(%q) = %q, want %q", tc.formatName, got, tc.want)
+		}
+	}
+}
+
+func TestHEIFFallbackPreservesTransientErrors(t *testing.T) {
+	ctx := context.Background()
+	missingBinErr := errors.New("ffprobe: exec: executable file not found")
+	got := missingHEIFConverterError("heif", missingBinErr)
+	if errors.Is(got, processing.ErrPermanentMedia) {
+		t.Fatalf("transient error marked permanent: %v", got)
+	}
+	if retried := queue.CancelPermanentMediaError(got, "ingestion", "key"); retried != missingBinErr {
+		t.Fatalf("transient HEIF fallback error should stay retryable, got %v", retried)
+	}
+
+	permanentDecodeErr := processing.PermanentMedia(errors.New("ffprobe could not decode an image frame"))
+	got = missingHEIFConverterError("avif", permanentDecodeErr)
+	if !errors.Is(got, processing.ErrPermanentMedia) {
+		t.Fatalf("permanent HEIF error lost marker: %v", got)
+	}
+	if _, _, _, err := ingestImageWithHEIFConverter(ctx, filepath.Join(t.TempDir(), "missing.heif"), "heif", func() (string, error) {
+		return "", exec.ErrNotFound
+	}); err == nil || errors.Is(err, processing.ErrPermanentMedia) {
+		t.Fatalf("transient HEIF fallback failure became permanent: %v", err)
+	}
+	if !processing.IsPermanentFFmpegStderr("Invalid data found when processing input") {
+		t.Fatal("expected corrupt container stderr to be permanent")
+	}
+	for _, transient := range []string{
+		"Input/output error",
+		"/data/Unsupported/photo.heif: Permission denied",
+		"Function not implemented",
+	} {
+		if processing.IsPermanentFFmpegStderr(transient) {
+			t.Fatalf("transient stderr %q classified as permanent", transient)
 		}
 	}
 }

@@ -34,6 +34,9 @@ func TestVectorSearchGuards(t *testing.T) {
 	if _, _, err := SimilarMediaByVector(ctx, nil, "", []float32{1, 0}, nil, 10, "not-base64!", "", ""); !errors.Is(err, ErrInvalidCursor) {
 		t.Fatalf("expected ErrInvalidCursor, got %v", err)
 	}
+	if _, _, err := SearchMedia(ctx, nil, "", 10, "not-base64!"); !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("search expected ErrInvalidCursor, got %v", err)
+	}
 
 	items, next, err = TagReviewMedia(ctx, nil, "cat", "p", "", false, 0, "")
 	if err != nil || len(items) != 0 || next != "" {

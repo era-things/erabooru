@@ -1,6 +1,7 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import { shouldPollMedia } from '$lib/utils/mediaLifecycle';
+	import { createPoller } from '$lib/utils/polling.svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import TabNav from '$lib/components/TabNav.svelte';
@@ -37,6 +38,9 @@
 	const hasVectorSearch = $derived(
 		typeof vectorSearchQuery === 'string' && vectorSearchQuery.length > 0
 	);
+	const aspectRatio = $derived(
+		media && media.width > 0 && media.height > 0 ? media.width / media.height : null
+	);
 
 	function applyMediaDetail(detail: MediaDetail) {
 		media = detail;
@@ -47,58 +51,61 @@
 		vectorSearchQuery = embedding ? `media:${embedding.space}:${detail.id}` : null;
 	}
 
+	type MediaPollResult = { skipped: true } | { skipped: false; detail: MediaDetail };
+	let activeId = '';
+	let activeGeneration = 0;
+
+	const mediaPoller = createPoller<MediaPollResult>({
+		intervalMs: 1000,
+		maxFailures: 3,
+		shouldRetryError: (err) => !(err instanceof ApiError && err.status === 404),
+		poll: async (signal) => {
+			const id = activeId;
+			if (!id) return { skipped: true };
+			if (mutation !== 'idle') return { skipped: true };
+			const revision = mutationRevision;
+			try {
+				const detail = await fetchMediaDetail(id, signal);
+				if (revision !== mutationRevision || mutation !== 'idle') return { skipped: true };
+				return { skipped: false, detail };
+			} catch (err) {
+				if (!signal.aborted && mutation !== 'idle') return { skipped: true };
+				throw err;
+			}
+		},
+		onData: (result) => {
+			if (!isCurrent(activeId, activeGeneration)) return false;
+			if (result.skipped) return true;
+			applyMediaDetail(result.detail);
+			mediaLoadError = '';
+			return shouldPollMedia(result.detail);
+		},
+		onError: (err) => {
+			if (!isCurrent(activeId, activeGeneration)) return;
+			console.error('failed to load media', err);
+			mediaLoadError =
+				err instanceof ApiError && err.status === 404
+					? 'Media not found.'
+					: 'Could not load media. Please try again.';
+		}
+	});
+
 	$effect(() => {
 		const id = page.params.id;
 		if (!id) return;
 		const generation = ++routeGeneration;
+		activeId = id;
+		activeGeneration = generation;
 		mutationRevision++;
 		mutation = 'idle';
-		const controller = new AbortController();
-		let cancelled = false;
-		let failedAttempts = 0;
-		let timer: ReturnType<typeof setTimeout> | undefined;
 		media = null;
 		mediaLoadError = '';
 		mutationError = '';
 		vectorSearchQuery = null;
 		edit = false;
-
-		async function loadMedia() {
-			try {
-				const revision = mutationRevision;
-				const detail = await fetchMediaDetail(id, controller.signal);
-				if (cancelled || generation !== routeGeneration || page.params.id !== id) return;
-				if (revision !== mutationRevision || mutation !== 'idle') {
-					timer = setTimeout(loadMedia, 1000);
-					return;
-				}
-				failedAttempts = 0;
-				applyMediaDetail(detail);
-				mediaLoadError = '';
-				if (shouldPollMedia(detail)) timer = setTimeout(loadMedia, 1000);
-			} catch (err) {
-				if (cancelled || page.params.id !== id) return;
-				if (mutation !== 'idle') {
-					timer = setTimeout(loadMedia, 1000);
-					return;
-				}
-				if (!(err instanceof ApiError && err.status === 404) && ++failedAttempts < 3) {
-					timer = setTimeout(loadMedia, 1000);
-				} else {
-					console.error('failed to load media', err);
-					mediaLoadError =
-						err instanceof ApiError && err.status === 404
-							? 'Media not found.'
-							: 'Could not load media. Please try again.';
-				}
-			}
-		}
-
-		void loadMedia();
+		untrack(() => void mediaPoller.start());
 		return () => {
-			cancelled = true;
-			controller.abort();
-			clearTimeout(timer);
+			mediaPoller.stop();
 		};
 	});
 
@@ -227,7 +234,9 @@
 {#if media && media.status === 'ready'}
 	<div
 		class="flex flex-col px-4 pb-4"
-		style={`--media-height: calc(100dvh - ${navigationHeight}px - 2rem); --media-aspect-ratio: ${media.width / media.height}`}
+		style={aspectRatio !== null
+			? `--media-height: calc(100dvh - ${navigationHeight}px - 2rem); --media-aspect-ratio: ${aspectRatio}`
+			: `--media-height: calc(100dvh - ${navigationHeight}px - 2rem)`}
 	>
 		<div class="flex flex-row items-start gap-6 py-4">
 			<div class="flex w-60 shrink-0 flex-col gap-4">
@@ -325,10 +334,19 @@
 			<div class="flex min-w-0 flex-1 flex-col items-center">
 				{#if isFormatVideo(media.format)}
 					<!-- svelte-ignore a11y_media_has_caption -->
-					<video controls loop playsinline src={media.url} class="media-file"></video>
+					<video
+						controls
+						loop
+						playsinline
+						src={media.url}
+						class={aspectRatio !== null ? 'media-file media-file-sized' : 'media-file'}
+					></video>
 				{:else}
 					<!-- svelte-ignore a11y_missing_attribute -->
-					<img src={media.url} class="media-file" />
+					<img
+						src={media.url}
+						class={aspectRatio !== null ? 'media-file media-file-sized' : 'media-file'}
+					/>
 				{/if}
 			</div>
 		</div>
@@ -356,10 +374,16 @@
 
 <style>
 	.media-file {
-		width: min(100%, calc(var(--media-height) * var(--media-aspect-ratio)));
+		max-width: 100%;
+		max-height: var(--media-height);
+		width: auto;
 		height: auto;
-		aspect-ratio: var(--media-aspect-ratio);
 		object-fit: contain;
+	}
+
+	.media-file-sized {
+		width: min(100%, calc(var(--media-height) * var(--media-aspect-ratio)));
+		aspect-ratio: var(--media-aspect-ratio);
 	}
 
 	.media-navigation :global(> div) {

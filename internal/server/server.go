@@ -77,7 +77,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	decode := processing.NewLimiter(cfg.DecodeConcurrency)
 	river.AddWorker(workers, &mediaworker.ProcessWorker{Store: store, DB: pool, Decode: decode, TagSync: tagRunner})
 	if embed.Available() {
-		batcher = processing.NewFrameBatcher(workCtx, inference, cfg.EmbeddingBatchSize, time.Duration(cfg.EmbeddingBatchTargetMS)*time.Millisecond, embed.VisionEmbeddingsRGB24)
+		batcher = processing.NewFrameBatcher(workCtx, inference, cfg.EmbeddingBatchSize, time.Duration(cfg.EmbeddingBatchTargetMS)*time.Millisecond, embed.NormalizeVisionFrame, embed.VisionEmbeddingsNormalized)
 		river.AddWorker(workers, &embedworker.ImageEmbedWorker{Store: store, DB: pool, Batcher: batcher, Decode: decode, TagSync: tagRunner})
 	}
 

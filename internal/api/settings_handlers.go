@@ -65,8 +65,7 @@ func createHiddenTagFilterHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 	}
 	return func(c *gin.Context) {
 		var body request
-		if err := c.BindJSON(&body); err != nil {
-			c.AbortWithStatus(http.StatusBadRequest)
+		if !bindLimitedJSONOrAbort(c, &body, 16<<10) {
 			return
 		}
 

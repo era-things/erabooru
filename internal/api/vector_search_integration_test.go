@@ -94,4 +94,15 @@ func TestPreviewsMediaVectorProfileIsolation(t *testing.T) {
 	if len(payload.Media) != 1 || payload.Media[0].ID != sameProfileID {
 		t.Fatalf("expected only matching profile item %q, got %+v", sameProfileID, payload.Media)
 	}
+
+	for _, target := range []string{
+		"/api/media/previews?cursor=not-base64!",
+		"/api/media/previews?q=" + tag + "&vector_q=media:" + sourceID + "&cursor=not-base64!",
+	} {
+		invalidRes := httptest.NewRecorder()
+		r.ServeHTTP(invalidRes, httptest.NewRequest(http.MethodGet, target, nil))
+		if invalidRes.Code != http.StatusBadRequest {
+			t.Fatalf("%s returned status %d: %s", target, invalidRes.Code, invalidRes.Body.String())
+		}
+	}
 }

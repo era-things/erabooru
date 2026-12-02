@@ -25,12 +25,12 @@
 		oncommit?: (event: { value: string; nativeEvent: KeyboardEvent }) => void;
 	}>();
 
-	const fallbackId = `tag-assist-${Math.random().toString(36).slice(2, 10)}`;
+	const fallbackId = $props.id();
 	const resolvedId = $derived(id ?? fallbackId);
 
 	let inputRef: HTMLInputElement | null = $state(null);
 	const request = createRequest<TagCount[]>();
-	const suggestions = $derived(request.current ?? []);
+	const suggestions = $derived(request.error ? [] : (request.current ?? []));
 	let highlighted = $state(-1);
 	let lastTerm = '';
 	let contextValue = '';
@@ -60,7 +60,7 @@
 	}
 
 	function updateContext(event: Event) {
-		if (disabled) return;
+		if (disabled || (event instanceof InputEvent && event.isComposing)) return;
 		const input = event.currentTarget as HTMLInputElement;
 		const text = input.value;
 		contextValue = text;
@@ -81,7 +81,8 @@
 		highlighted = -1;
 		void request.run(
 			(signal) => fetchTagSuggestions(term, signal),
-			(results) => (highlighted = results.length > 0 ? 0 : -1)
+			(results) => (highlighted = results.length > 0 ? 0 : -1),
+			{ preserveCurrent: true }
 		);
 	}
 
@@ -94,12 +95,15 @@
 		value = contextValue;
 		const newCursor = prefix.length + replacement.length;
 		requestAnimationFrame(() => {
-			inputRef?.setSelectionRange(newCursor, newCursor);
+			if (inputRef && document.activeElement === inputRef) {
+				inputRef.setSelectionRange(newCursor, newCursor);
+			}
 		});
 		clearSuggestions();
 	}
 
 	function handleKeyup(event: KeyboardEvent) {
+		if (event.isComposing || event.keyCode === 229) return;
 		if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) updateContext(event);
 	}
 
@@ -110,6 +114,7 @@
 	}
 
 	function handleKeydown(event: KeyboardEvent) {
+		if (event.isComposing || event.keyCode === 229) return;
 		if (event.key === 'Tab' && suggestions.length) {
 			event.preventDefault();
 			moveHighlight(event.shiftKey ? -1 : 1);
@@ -147,7 +152,10 @@
 	}
 
 	$effect(() => {
-		if (disabled || value !== contextValue) clearSuggestions();
+		if (disabled || value !== contextValue) {
+			contextValue = value;
+			clearSuggestions();
+		}
 	});
 </script>
 

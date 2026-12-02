@@ -1,58 +1,59 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { fetchTagStatisticsStatus, rebuildTagStatistics } from '$lib/api';
 	import type { TagStatisticsStatus } from '$lib/api';
+	import { createPoller } from '$lib/utils/polling.svelte';
+
+	const activeStates = new Set(['available', 'pending', 'running', 'retryable', 'scheduled']);
 
 	let status = $state<TagStatisticsStatus | null>(null);
 	let starting = $state(false);
 	let legacyProfile = $state('');
 	let error = $state('');
-	let refresh = $state(0);
-	const active = $derived(
-		status !== null &&
-			['available', 'pending', 'running', 'retryable', 'scheduled'].includes(status.state)
-	);
-	let mounted = $state(false);
-	onMount(() => {
-		mounted = true;
+	const active = $derived(status !== null && activeStates.has(status.state));
+	let destroyed = false;
+	let rebuildController: AbortController | undefined;
+
+	onDestroy(() => {
+		destroyed = true;
+		rebuildController?.abort();
 	});
 
-	$effect(() => {
-		if (!mounted) return;
-		void refresh;
-		const controller = new AbortController();
-		let timer: ReturnType<typeof setTimeout>;
-		async function poll() {
-			try {
-				const result = await fetchTagStatisticsStatus(controller.signal);
-				if (controller.signal.aborted) return;
-				status = result;
-				error = '';
-				if (['available', 'pending', 'running', 'retryable', 'scheduled'].includes(result.state))
-					timer = setTimeout(poll, 1500);
-			} catch {
-				if (!controller.signal.aborted) error = 'Could not check rebuild status.';
-			}
+	const poller = createPoller<TagStatisticsStatus>({
+		intervalMs: 1500,
+		poll: fetchTagStatisticsStatus,
+		onData: (result) => {
+			status = result;
+			error = '';
+			return activeStates.has(result.state);
+		},
+		onError: () => {
+			error = 'Could not check rebuild status.';
 		}
-		void poll();
-		return () => {
-			controller.abort();
-			clearTimeout(timer);
-		};
+	});
+
+	onMount(() => {
+		void poller.start();
 	});
 
 	async function rebuild() {
-		if (starting || active) return;
+		if (starting || active || destroyed) return;
 		starting = true;
 		error = '';
+		const controller = new AbortController();
+		rebuildController = controller;
 		try {
-			await rebuildTagStatistics(legacyProfile);
+			await rebuildTagStatistics(legacyProfile, controller.signal);
+			if (destroyed || controller.signal.aborted) return;
 			legacyProfile = '';
-			refresh++;
+			void poller.start();
 		} catch {
-			error = 'Could not start the rebuild. Please try again.';
+			if (!destroyed && !controller.signal.aborted) {
+				error = 'Could not start the rebuild. Please try again.';
+			}
 		} finally {
-			starting = false;
+			if (rebuildController === controller) rebuildController = undefined;
+			if (!destroyed) starting = false;
 		}
 	}
 </script>
@@ -104,5 +105,6 @@
 		{/if}
 	</div>
 	{#if error}<p role="alert" class="text-sm text-red-700">{error}</p>
-		<button class="text-sm underline" onclick={() => refresh++}>Refresh status</button>{/if}
+		<button class="text-sm underline" onclick={() => void poller.start()}>Refresh status</button
+		>{/if}
 </section>

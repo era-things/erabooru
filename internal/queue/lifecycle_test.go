@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"testing"
 
+	"era/booru/internal/processing"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 )
@@ -49,5 +51,20 @@ func TestRecordMediaFailureRecoversAndRecordsUsingLiveContext(t *testing.T) {
 	err := work()
 	if err == nil || err != recorded || err.Error() != "media processing panic: failure" || status != "retrying" {
 		t.Fatalf("returned %v, recorded %v with status %q", err, recorded, status)
+	}
+}
+
+func TestCancelPermanentMediaError(t *testing.T) {
+	if err := CancelMissingObject(fmt.Errorf("stat: %w", os.ErrNotExist), "abc"); FailureStatus(&rivertype.JobRow{Attempt: 1, MaxAttempts: 3}, err) != "failed" {
+		t.Fatalf("missing object remained retryable: %v", err)
+	}
+	if err := CancelPermanentMediaError(processing.PermanentMedia(errors.New("ffprobe could not decode an image frame")), "ingestion", "abc"); FailureStatus(&rivertype.JobRow{Attempt: 1, MaxAttempts: 3}, err) != "failed" {
+		t.Fatalf("corrupt decode remained retryable: %v", err)
+	}
+	if err := CancelPermanentMediaError(errors.New("heif image requires a HEIF-capable decoder: exit status 1"), "ingestion", "abc"); FailureStatus(&rivertype.JobRow{Attempt: 1, MaxAttempts: 3}, err) != "retrying" {
+		t.Fatalf("untyped message cancelled a transient error: %v", err)
+	}
+	if err := CancelPermanentMediaError(errors.New("exit status 1"), "ingestion", "abc"); FailureStatus(&rivertype.JobRow{Attempt: 1, MaxAttempts: 3}, err) != "retrying" {
+		t.Fatalf("generic probe failure was cancelled: %v", err)
 	}
 }

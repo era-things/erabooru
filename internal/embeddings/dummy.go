@@ -16,6 +16,14 @@ func VisionEmbeddingsRGB24([][]byte) ([][]float32, error) {
 	return nil, nil
 }
 
+func NormalizeVisionFrame([]byte) ([]float32, error) {
+	return nil, nil
+}
+
+func VisionEmbeddingsNormalized([][]float32) ([][]float32, error) {
+	return nil, nil
+}
+
 func TextEmbedding(string) ([]float32, error) {
 	return nil, nil
 }

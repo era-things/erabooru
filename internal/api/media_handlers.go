@@ -88,13 +88,7 @@ func listPreviewsHandler(pool *pgxpool.Pool, limiter *processing.InferenceLimite
 
 		if randomSort {
 			items, nextCursor, err = search.RandomMedia(c.Request.Context(), pool, tagQuery, params.Get("seed"), pageSize, cursor)
-			if err != nil {
-				if errors.Is(err, search.ErrInvalidCursor) {
-					c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-				} else {
-					log.Printf("random media search: %v", err)
-					c.AbortWithStatus(http.StatusInternalServerError)
-				}
+			if abortSearchError(c, "random media search", err) {
 				return
 			}
 		} else if vectorQuery != "" {
@@ -153,22 +147,31 @@ func listPreviewsHandler(pool *pgxpool.Pool, limiter *processing.InferenceLimite
 				items = []db.Media{}
 			} else {
 				items, nextCursor, err = search.SimilarMediaByVector(requestCtx, pool, vectorName, vec, profiles, pageSize, cursor, excludeID, tagQuery)
-				if err != nil {
-					log.Printf("vector media search: %v", err)
-					c.AbortWithStatus(http.StatusInternalServerError)
+				if abortSearchError(c, "vector media search", err) {
 					return
 				}
 			}
 		} else {
 			items, nextCursor, err = search.SearchMedia(c.Request.Context(), pool, tagQuery, pageSize, cursor)
-			if err != nil {
-				log.Printf("search media: %v", err)
-				c.AbortWithStatus(http.StatusInternalServerError)
+			if abortSearchError(c, "search media", err) {
 				return
 			}
 		}
 		c.JSON(http.StatusOK, gin.H{"media": mediaResponses(items, true), "next_cursor": nextCursor})
 	}
+}
+
+func abortSearchError(c *gin.Context, operation string, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, search.ErrInvalidCursor) {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return true
+	}
+	log.Printf("%s: %v", operation, err)
+	c.AbortWithStatus(http.StatusInternalServerError)
+	return true
 }
 
 // Existence is independent of processing state and hidden-tag filters, just as

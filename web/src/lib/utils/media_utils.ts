@@ -13,12 +13,13 @@ export function mediaBorderClass(format: string): string {
 	return isFormatVideo(format) ? 'border-2 border-dashed border-neutral-900' : '';
 }
 export function toMediaPreview(item: MediaItem): MediaPreviewItem {
-	const displayHeight = Math.min(item.height, item.width * 3);
+	const hasDimensions = item.width > 0 && item.height > 0;
+	const displayHeight = hasDimensions ? Math.min(item.height, item.width * 3) : item.height;
 	return {
 		...item,
 		height: displayHeight,
 		displayHeight,
 		originalHeight: item.height,
-		cropped: displayHeight < item.height
+		cropped: hasDimensions && displayHeight < item.height
 	};
 }

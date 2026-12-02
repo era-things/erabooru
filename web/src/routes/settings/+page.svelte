@@ -9,12 +9,16 @@
 		fetchHiddenTagFilters,
 		createHiddenTagFilter,
 		selectHiddenTagFilter,
-		deleteHiddenTagFilter
+		deleteHiddenTagFilter,
+		ApiError
 	} from '$lib/api';
-	import type { HiddenTagFilter } from '$lib/api';
-	import { onMount } from 'svelte';
+	import type { HiddenTagFilter, RepairScan } from '$lib/api';
+	import { createPoller } from '$lib/utils/polling.svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import TagAssistInput from '$lib/components/TagAssistInput.svelte';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
+
+	const repairJobStorageKey = 'erabooru:repair_job_id';
 
 	let fileInput: HTMLInputElement;
 	let confirmation: ConfirmDialog;
@@ -25,42 +29,112 @@
 	let newFilterValue = $state('');
 	let importing = $state(false);
 	let importResult = $state<{ text: string; error: boolean }>();
-	let repairing = $state(false);
+	let startingRepair = $state(false);
+	let activeRepairJobId = $state<number | null>(null);
 	let repairStatus = $state('');
+	let repairCheckFailed = $state(false);
 	const repairRequests = new AbortController();
+	let filterRequests: AbortController | undefined;
+
+	function readStoredRepairJobId(): number | null {
+		if (typeof sessionStorage === 'undefined') return null;
+		const raw = sessionStorage.getItem(repairJobStorageKey);
+		if (!raw) return null;
+		const parsed = Number(raw);
+		return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+	}
+
+	function setActiveRepairJob(id: number | null) {
+		activeRepairJobId = id;
+		if (typeof sessionStorage === 'undefined') return;
+		if (id === null) {
+			sessionStorage.removeItem(repairJobStorageKey);
+		} else {
+			sessionStorage.setItem(repairJobStorageKey, String(id));
+		}
+	}
+
+	function applyRepairScan(job: RepairScan): boolean {
+		repairCheckFailed = false;
+		if (job.state === 'completed') {
+			const result = job.result;
+			const count = result
+				? result.processing_jobs + result.embedding_jobs + result.cleanup_jobs
+				: 0;
+			repairStatus = count
+				? `Repair scan complete. Queued ${count} background ${count === 1 ? 'job' : 'jobs'}.`
+				: 'Repair scan complete. No work needed to be queued.';
+			setActiveRepairJob(null);
+			return false;
+		}
+		if (job.state === 'discarded' || job.state === 'cancelled') {
+			repairStatus = 'The repair scan did not finish. You can start it again.';
+			setActiveRepairJob(null);
+			return false;
+		}
+		if (job.state === 'running') {
+			repairStatus = 'Scanning the collection…';
+		} else if (job.state === 'retryable') {
+			repairStatus = 'The repair scan was interrupted. Waiting to retry…';
+		} else {
+			repairStatus = 'The repair scan is queued.';
+		}
+		return true;
+	}
+
+	const repairPoller = createPoller<RepairScan>({
+		intervalMs: 2000,
+		maxFailures: 3,
+		shouldRetryError: (err) => !(err instanceof ApiError && err.status === 404),
+		poll: (signal) => {
+			if (activeRepairJobId === null) return Promise.reject(new Error('No active repair job'));
+			return fetchMediaRepair(activeRepairJobId, signal);
+		},
+		onData: applyRepairScan,
+		onError: (err) => {
+			if (err instanceof ApiError && err.status === 404) {
+				setActiveRepairJob(null);
+				repairCheckFailed = false;
+				repairStatus = 'The previous repair scan is no longer available. You can start it again.';
+				return;
+			}
+			repairCheckFailed = true;
+			repairStatus = `Could not check the repair scan. ${err}`;
+		}
+	});
+
+	const repairing = $derived(startingRepair || repairPoller.active);
+
+	onDestroy(() => {
+		repairRequests.abort();
+		filterRequests?.abort();
+	});
 
 	async function regenerate() {
 		if (repairing) return;
-		repairing = true;
+		startingRepair = true;
+		repairCheckFailed = false;
 		try {
-			const { signal } = repairRequests;
-			let job = await startMediaRepair(signal);
-			for (;;) {
-				if (job.state === 'completed') {
-					const result = job.result;
-					const count = result
-						? result.processing_jobs + result.embedding_jobs + result.cleanup_jobs
-						: 0;
-					repairStatus = count
-						? `Repair scan complete. Queued ${count} background ${count === 1 ? 'job' : 'jobs'}.`
-						: 'Repair scan complete. No work needed to be queued.';
-					break;
-				}
-				if (job.state === 'discarded' || job.state === 'cancelled') {
-					repairStatus = 'The repair scan did not finish. You can start it again.';
-					break;
-				}
-				repairStatus =
-					job.state === 'running' ? 'Scanning the collection…' : 'The repair scan is queued.';
-				await new Promise((resolve) => setTimeout(resolve, 2000));
-				if (signal.aborted) break;
-				job = await fetchMediaRepair(job.job_id, signal);
+			const job = await startMediaRepair(repairRequests.signal);
+			if (repairRequests.signal.aborted) return;
+			setActiveRepairJob(job.job_id);
+			if (applyRepairScan(job)) {
+				void repairPoller.start(2000);
 			}
 		} catch (err) {
-			if (!repairRequests.signal.aborted) repairStatus = `Could not check the repair scan. ${err}`;
+			if (!repairRequests.signal.aborted) {
+				repairCheckFailed = activeRepairJobId !== null;
+				repairStatus = `Could not start the repair scan. ${err}`;
+			}
 		} finally {
-			repairing = false;
+			startingRepair = false;
 		}
+	}
+
+	function retryRepairStatus() {
+		if (activeRepairJobId === null || repairing) return;
+		repairCheckFailed = false;
+		void repairPoller.start(0);
 	}
 
 	async function importTags(event: Event) {
@@ -84,17 +158,25 @@
 	}
 
 	async function loadHiddenFilters() {
+		filterRequests?.abort();
+		const controller = new AbortController();
+		filterRequests = controller;
 		filtersLoading = true;
 		filtersError = '';
 		try {
-			const data = await fetchHiddenTagFilters();
+			const data = await fetchHiddenTagFilters(controller.signal);
+			if (controller.signal.aborted) return;
 			filters = data.filters;
 			activeFilterId = data.active?.id ?? null;
 		} catch (err) {
+			if (controller.signal.aborted) return;
 			console.error(err);
 			filtersError = 'Could not load hidden tag filters. Try refreshing the list.';
 		} finally {
-			filtersLoading = false;
+			if (filterRequests === controller) {
+				filterRequests = undefined;
+				filtersLoading = false;
+			}
 		}
 	}
 
@@ -153,8 +235,12 @@
 	}
 
 	onMount(() => {
-		loadHiddenFilters();
-		return () => repairRequests.abort();
+		void loadHiddenFilters();
+		const storedRepairJobId = readStoredRepairJobId();
+		if (storedRepairJobId !== null) {
+			activeRepairJobId = storedRepairJobId;
+			void repairPoller.start(0);
+		}
 	});
 </script>
 
@@ -181,7 +267,14 @@
 		<input type="file" bind:this={fileInput} accept=".gz" class="hidden" onchange={importTags} />
 	</div>
 	{#if repairStatus}
-		<p class="text-sm" role="status">{repairStatus}</p>
+		<div class="flex flex-wrap items-center gap-2 text-sm">
+			<p role={repairCheckFailed ? 'alert' : 'status'} class:text-red-600={repairCheckFailed}>
+				{repairStatus}
+			</p>
+			{#if repairCheckFailed && activeRepairJobId !== null && !repairing}
+				<button type="button" class="underline" onclick={retryRepairStatus}>Retry check</button>
+			{/if}
+		</div>
 	{/if}
 	{#if importResult}
 		<p

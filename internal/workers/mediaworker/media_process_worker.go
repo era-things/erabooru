@@ -61,11 +61,11 @@ func (w *ProcessWorker) Work(ctx context.Context, job *river.Job[queue.ProcessAr
 	src := w.Store.OriginalPath(job.Args.Key)
 	header, err := readHeader(src, 512)
 	if err != nil {
-		return err
+		return queue.CancelMissingObject(err, job.Args.Key)
 	}
 	stat, err := os.Stat(src)
 	if err != nil {
-		return err
+		return queue.CancelMissingObject(err, job.Args.Key)
 	}
 	var item db.Media
 	if format := processing.ImageFormatFromHeader(header); format != "" {
@@ -74,7 +74,7 @@ func (w *ProcessWorker) Work(ctx context.Context, job *river.Job[queue.ProcessAr
 		item, err = w.processVideo(ctx, job.Args.Key, job.Args.Generation, header)
 	}
 	if err != nil {
-		return err
+		return queue.CancelPermanentMediaError(err, "ingestion", job.Args.Key)
 	}
 	item.Size = stat.Size()
 	item.Generation = job.Args.Generation
@@ -351,7 +351,7 @@ func ffmpegPreview(ctx context.Context, src, seek string) ([]byte, error) {
 		return nil, decodeCommandError(ctx, "ffmpeg preview", err)
 	}
 	if _, err := jpeg.DecodeConfig(bytes.NewReader(preview)); err != nil {
-		return nil, fmt.Errorf("ffmpeg produced an invalid JPEG preview: %w", err)
+		return nil, processing.PermanentMedia(fmt.Errorf("ffmpeg produced an invalid JPEG preview: %w", err))
 	}
 	return preview, nil
 }

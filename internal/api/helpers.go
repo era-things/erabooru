@@ -1,6 +1,9 @@
 package api
 
 import (
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -8,7 +11,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const mediaBatchLimit = 100
+const (
+	mediaBatchLimit      = 100
+	defaultJSONBodyLimit = 1 << 20
+)
 
 func validMediaIDs(ids []string) bool {
 	if len(ids) == 0 || len(ids) > mediaBatchLimit {
@@ -34,9 +40,31 @@ func idParam(c *gin.Context) (string, bool) {
 	return id, true
 }
 
-// bindJSONOrAbort binds JSON body into dst or aborts with 400 status.
+// bindJSONOrAbort binds a bounded JSON body into dst or aborts with 400/413 status.
 func bindJSONOrAbort(c *gin.Context, dst any) bool {
-	if err := c.BindJSON(dst); err != nil {
+	return bindLimitedJSONOrAbort(c, dst, defaultJSONBodyLimit)
+}
+
+func bindLimitedJSONOrAbort(c *gin.Context, dst any, maxBytes int64) bool {
+	if c.Request == nil || c.Request.Body == nil {
+		c.AbortWithStatus(http.StatusBadRequest)
+		return false
+	}
+	body := c.Request.Body
+	if maxBytes > 0 {
+		body = http.MaxBytesReader(c.Writer, body, maxBytes)
+	}
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		var limitErr *http.MaxBytesError
+		if errors.As(err, &limitErr) {
+			c.AbortWithStatus(http.StatusRequestEntityTooLarge)
+		} else {
+			c.AbortWithStatus(http.StatusBadRequest)
+		}
+		return false
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
 		c.AbortWithStatus(http.StatusBadRequest)
 		return false
 	}

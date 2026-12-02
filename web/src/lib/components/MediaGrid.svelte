@@ -5,7 +5,7 @@
 	import { PAGE_SIZE } from '$lib/constants';
 	import { fetchMediaPreviews } from '$lib/api';
 	import type { MediaPreviewsResponse } from '$lib/api';
-	import { createRequest } from '$lib/utils/request.svelte';
+	import { createCursorFeed } from '$lib/utils/cursorFeed.svelte';
 	import { toMediaPreview } from '$lib/utils/media_utils';
 
 	let {
@@ -19,12 +19,15 @@
 		seed?: string;
 		pageSize?: number;
 	} = $props();
-	let media: MediaPreviewItem[] = $state([]);
 	let mounted = $state(false);
-	let nextCursor = $state<string | null>(null);
-	const request = createRequest<MediaPreviewsResponse>();
-	const loading = $derived(request.loading);
-	const error = $derived(request.error?.message ?? '');
+	const feed = createCursorFeed<MediaPreviewItem, MediaPreviewsResponse>((data) => ({
+		items: data.media.map(toMediaPreview),
+		nextCursor: data.next_cursor || ''
+	}));
+	const media = $derived(feed.items);
+	const nextCursor = $derived(feed.nextCursor || null);
+	const loading = $derived(feed.loading);
+	const error = $derived(feed.error?.message ?? '');
 
 	const queryKey = $derived(JSON.stringify([query, pageSize, vectorQuery, seed]));
 	let loadedKey = '';
@@ -35,37 +38,22 @@
 
 	export function restoreState(saved: MediaGridState): boolean {
 		if (saved.key !== queryKey) return false;
-		request.cancel();
 		loadedKey = saved.key;
-		media = saved.media;
-		nextCursor = saved.nextCursor;
+		feed.restore(saved.media, saved.nextCursor ?? '');
 		return true;
 	}
 
 	$effect(() => {
-		if (mounted && queryKey !== loadedKey) untrack(() => void load(null));
+		if (mounted && queryKey !== loadedKey) untrack(() => void load(false));
 	});
 
-	function load(cursor: string | null) {
-		if (cursor && loading) return;
+	function load(append: boolean) {
 		if (vectorQuery.trim() === ':random' && !seed) return;
 		loadedKey = queryKey;
-		if (!cursor) {
-			media = [];
-			nextCursor = null;
-		}
-		return request.run(
-			(signal) => fetchMediaPreviews(query, pageSize, vectorQuery, cursor, signal, seed),
-			(data) => {
-				const previews = data.media.map(toMediaPreview);
-				if (cursor) {
-					const loadedIds = new Set(media.map((item) => item.id));
-					media = [...media, ...previews.filter((item) => !loadedIds.has(item.id))];
-				} else {
-					media = previews;
-				}
-				nextCursor = data.next_cursor || null;
-			}
+		return feed.load(
+			(cursor, signal) =>
+				fetchMediaPreviews(query, pageSize, vectorQuery, cursor || null, signal, seed),
+			{ append }
 		);
 	}
 
@@ -89,7 +77,7 @@
 			type="button"
 			class="rounded border px-4 py-2"
 			disabled={loading}
-			onclick={() => load(nextCursor)}
+			onclick={() => load(Boolean(nextCursor))}
 		>
 			{loading ? 'Loading…' : error ? 'Retry' : 'Load more'}
 		</button>

@@ -130,9 +130,15 @@ export async function fetchTagStatisticsStatus(signal?: AbortSignal): Promise<Ta
 	return handleJson(await fetch(`${apiBase}/settings/tag-statistics`, { signal }));
 }
 
-export async function rebuildTagStatistics(legacyProfile = ''): Promise<void> {
+export async function rebuildTagStatistics(
+	legacyProfile = '',
+	signal?: AbortSignal
+): Promise<void> {
 	const query = legacyProfile ? `?legacy_profile=${encodeURIComponent(legacyProfile)}` : '';
-	const res = await fetch(`${apiBase}/settings/tag-statistics/rebuild${query}`, { method: 'POST' });
+	const res = await fetch(`${apiBase}/settings/tag-statistics/rebuild${query}`, {
+		method: 'POST',
+		signal
+	});
 	if (!res.ok) throw new ApiError(res.status, `Could not start rebuild (HTTP ${res.status})`);
 }
 
@@ -202,8 +208,8 @@ export async function importMediaTags(file: File): Promise<number> {
 	return payload.records_restored;
 }
 
-export async function fetchTags(): Promise<TagCount[]> {
-	const res = await fetch(`${apiBase}/tags`);
+export async function fetchTags(signal?: AbortSignal): Promise<TagCount[]> {
+	const res = await fetch(`${apiBase}/tags`, { signal });
 	const data = await handleJson<{ tags: TagCount[] }>(res);
 	return data.tags;
 }
@@ -231,8 +237,10 @@ export async function fetchTagSuggestions(
 	return data.tags;
 }
 
-export async function fetchHiddenTagFilters(): Promise<HiddenTagFiltersResponse> {
-	const res = await fetch(`${apiBase}/settings/hidden-tags`);
+export async function fetchHiddenTagFilters(
+	signal?: AbortSignal
+): Promise<HiddenTagFiltersResponse> {
+	const res = await fetch(`${apiBase}/settings/hidden-tags`, { signal });
 	return handleJson<HiddenTagFiltersResponse>(res);
 }
 

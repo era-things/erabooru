@@ -75,7 +75,7 @@ func (w *ImageEmbedWorker) Work(ctx context.Context, job *river.Job[queue.EmbedA
 		vec, err = w.videoEmbedding(ctx, job.Args.Key, media, inputSize)
 		if err != nil {
 			log.Printf("Failed to generate video embedding: %v", err)
-			return classifyEmbeddingError(err, job.Args.Key)
+			return queue.CancelPermanentMediaError(err, "embedding", job.Args.Key)
 		}
 	} else {
 		profile = profile.ForImagePreview(media.VipsPreview)
@@ -85,13 +85,13 @@ func (w *ImageEmbedWorker) Work(ctx context.Context, job *river.Job[queue.EmbedA
 		timings.Prepare += time.Since(preparedAt)
 		if prepareErr != nil {
 			if _, statErr := os.Stat(previewPath); statErr != nil {
-				return classifyObjectError(statErr, job.Args.Key)
+				return queue.CancelMissingObject(statErr, job.Args.Key)
 			}
-			return classifyEmbeddingError(prepareErr, job.Args.Key)
+			return queue.CancelPermanentMediaError(prepareErr, "embedding", job.Args.Key)
 		}
 		vectors, inferErr := w.Batcher.Embed(ctx, [][]byte{raw})
 		if inferErr != nil {
-			return classifyEmbeddingError(inferErr, job.Args.Key)
+			return queue.CancelPermanentMediaError(inferErr, "embedding", job.Args.Key)
 		}
 		vec = vectors[0]
 	}
@@ -109,49 +109,6 @@ func (w *ImageEmbedWorker) Work(ctx context.Context, job *river.Job[queue.EmbedA
 	return nil
 }
 
-func classifyObjectError(err error, key string) error {
-	if err == nil {
-		return nil
-	}
-	if os.IsNotExist(err) {
-		return river.JobCancel(fmt.Errorf("object %s missing: %w", key, err))
-	}
-	return err
-}
-
-func classifyEmbeddingError(err error, key string) error {
-	if err == nil {
-		return nil
-	}
-	if isFatalEmbeddingError(err) {
-		return river.JobCancel(fmt.Errorf("embedding cannot be generated for %s: %w", key, err))
-	}
-	return err
-}
-
-func isFatalEmbeddingError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	fatalSubstrings := []string{
-		"Corrupt JPEG data",
-		"no frames extracted",
-		"unexpected raw buffer length",
-		"invalid sample count",
-		"invalid vision input size",
-	}
-	for _, sub := range fatalSubstrings {
-		if strings.Contains(msg, sub) {
-			return true
-		}
-	}
-	if strings.Contains(msg, "vips thumbnail") && strings.Contains(msg, "VipsJpeg") {
-		return true
-	}
-	return false
-}
-
 func (w *ImageEmbedWorker) videoEmbedding(ctx context.Context, key string, media db.Media, inputSize int) ([]float32, error) {
 	duration := 0
 	if media.Duration != nil && *media.Duration > 0 {
@@ -162,7 +119,7 @@ func (w *ImageEmbedWorker) videoEmbedding(ctx context.Context, key string, media
 
 	src := w.Store.OriginalPath(key)
 	if _, err := os.Stat(src); err != nil {
-		return nil, classifyObjectError(err, key)
+		return nil, queue.CancelMissingObject(err, key)
 	}
 
 	waitAt := time.Now()
@@ -183,7 +140,7 @@ func (w *ImageEmbedWorker) videoEmbedding(ctx context.Context, key string, media
 		return nil, err
 	}
 	if len(frames) == 0 {
-		return nil, fmt.Errorf("no frames extracted for video %s", key)
+		return nil, processing.PermanentMedia(fmt.Errorf("no frames extracted for video %s", key))
 	}
 	vectors, err := w.Batcher.Embed(ctx, frames)
 	if err != nil {
@@ -208,58 +165,73 @@ func samplingDenominator(duration, samples int) int {
 	return samples
 }
 
+func letterboxFilter(size int) string {
+	return fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(%d-iw)/2:(%d-ih)/2:color=black", size, size, size, size, size, size)
+}
+
 func videoFrameArgs(src string, duration, samples, size int) []string {
-	args := []string{"-loglevel", "error", "-nostdin", "-threads", processing.FFmpegThreads(),
-		"-i", src, "-map", "0:v:0", "-an", "-sn", "-dn", "-filter_threads", "1"}
-	vf := fmt.Sprintf("fps=%d/%d,scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(%d-iw)/2:(%d-ih)/2:color=black",
-		samples, samplingDenominator(duration, samples), size, size, size, size, size, size)
-	return append(args, "-vf", vf, "-frames:v", strconv.Itoa(samples), "-pix_fmt", "rgb24", "-threads", processing.FFmpegThreads(), "-f", "rawvideo", "pipe:1")
-}
-
-func videoSeekArgs(src string, size int, seeks []float64) []string {
 	threads := processing.FFmpegThreads()
-	args := []string{"-loglevel", "error", "-nostdin", "-filter_complex_threads", "1"}
-	for _, seek := range seeks {
-		args = append(args, "-threads", threads, "-ss", strconv.FormatFloat(seek, 'f', 6, 64), "-i", src)
-	}
-	branch := fmt.Sprintf("trim=end_frame=1,setpts=PTS-STARTPTS,scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(%d-iw)/2:(%d-ih)/2:color=black,setsar=1",
-		size, size, size, size, size, size)
-	var graph strings.Builder
-	for i := range seeks {
-		fmt.Fprintf(&graph, "[%d:v:0]%s[v%d];", i, branch, i)
-	}
-	for i := range seeks {
-		fmt.Fprintf(&graph, "[v%d]", i)
-	}
-	fmt.Fprintf(&graph, "concat=n=%d:v=1:a=0[out]", len(seeks))
-	return append(args, "-filter_complex", graph.String(), "-map", "[out]", "-an", "-sn", "-dn",
-		"-frames:v", strconv.Itoa(len(seeks)), "-vsync", "passthrough", "-pix_fmt", "rgb24", "-threads", threads, "-f", "rawvideo", "pipe:1")
+	vf := fmt.Sprintf("fps=%d/%d,%s", samples, samplingDenominator(duration, samples), letterboxFilter(size))
+	return []string{"-loglevel", "error", "-nostdin", "-threads", threads,
+		"-i", src, "-map", "0:v:0", "-an", "-sn", "-dn", "-filter_threads", "1",
+		"-vf", vf, "-frames:v", strconv.Itoa(samples), "-pix_fmt", "rgb24", "-threads", threads, "-f", "rawvideo", "pipe:1"}
 }
 
-func extractVideoFrames(ctx context.Context, src string, duration, samples, size int) ([][]byte, error) {
-	if samples < 1 || size < 1 {
-		return nil, fmt.Errorf("invalid video sampling dimensions")
-	}
-	var args []string
-	if videoSamplingMode(duration) == "seek" {
-		seeks := make([]float64, samples)
-		for i := range seeks {
-			seeks[i] = (float64(i) + 0.5) * float64(duration) / float64(samples)
-		}
-		args = videoSeekArgs(src, size, seeks)
-	} else {
-		args = videoFrameArgs(src, duration, samples, size)
-	}
+func videoSeekArgs(src string, size int, seek float64) []string {
+	threads := processing.FFmpegThreads()
+	vf := letterboxFilter(size) + ",setsar=1"
+	return []string{"-loglevel", "error", "-nostdin", "-threads", threads,
+		"-ss", strconv.FormatFloat(seek, 'f', 6, 64), "-i", src,
+		"-map", "0:v:0", "-an", "-sn", "-dn", "-frames:v", "1", "-filter_threads", "1",
+		"-vf", vf, "-pix_fmt", "rgb24", "-threads", threads, "-f", "rawvideo", "pipe:1"}
+}
+
+func runFFmpegRaw(ctx context.Context, args []string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	output, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("ffmpeg frame extraction: %w: %s", err, strings.TrimSpace(stderr.String()))
+		text := strings.TrimSpace(stderr.String())
+		wrapped := fmt.Errorf("ffmpeg frame extraction: %w: %s", err, text)
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && processing.IsPermanentFFmpegStderr(text) {
+			return nil, processing.PermanentMedia(wrapped)
+		}
+		return nil, wrapped
+	}
+	return output, nil
+}
+
+func extractVideoFrames(ctx context.Context, src string, duration, samples, size int) ([][]byte, error) {
+	if samples < 1 || size < 1 {
+		return nil, processing.PermanentMedia(fmt.Errorf("invalid video sampling dimensions"))
 	}
 	frameBytes := 3 * size * size
+	if videoSamplingMode(duration) == "seek" {
+		frames := make([][]byte, 0, samples)
+		for i := range samples {
+			seek := (float64(i) + 0.5) * float64(duration) / float64(samples)
+			output, err := runFFmpegRaw(ctx, videoSeekArgs(src, size, seek))
+			if err != nil {
+				return nil, err
+			}
+			if len(output) == 0 {
+				continue
+			}
+			if len(output) != frameBytes {
+				return nil, processing.PermanentMedia(fmt.Errorf("unexpected raw buffer length %d", len(output)))
+			}
+			frames = append(frames, output)
+		}
+		return frames, nil
+	}
+	output, err := runFFmpegRaw(ctx, videoFrameArgs(src, duration, samples, size))
+	if err != nil {
+		return nil, err
+	}
 	if len(output)%frameBytes != 0 {
-		return nil, fmt.Errorf("unexpected raw buffer length %d", len(output))
+		return nil, processing.PermanentMedia(fmt.Errorf("unexpected raw buffer length %d", len(output)))
 	}
 	frames := make([][]byte, 0, len(output)/frameBytes)
 	for offset := 0; offset < len(output); offset += frameBytes {
@@ -283,11 +255,11 @@ func videoSampleCount(durationSeconds int) int {
 
 func averageVectors(vectors [][]float32) ([]float32, error) {
 	if len(vectors) == 0 {
-		return nil, fmt.Errorf("no vectors to average")
+		return nil, processing.PermanentMedia(fmt.Errorf("no vectors to average"))
 	}
 	dim := len(vectors[0])
 	if dim == 0 {
-		return nil, fmt.Errorf("vector dimension is zero")
+		return nil, processing.PermanentMedia(fmt.Errorf("vector dimension is zero"))
 	}
 	avg := make([]float32, dim)
 	for i, vec := range vectors {

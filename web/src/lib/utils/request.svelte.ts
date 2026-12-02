@@ -7,17 +7,25 @@ export function createRequest<T>() {
 	let error = $state<Error>();
 	let controller: AbortController | undefined;
 
-	function cancel() {
+	function abortActive(clearCurrent: boolean) {
 		controller?.abort();
 		controller = undefined;
-		current = undefined;
+		if (clearCurrent) current = undefined;
 		error = undefined;
 		loading = false;
 	}
+
+	function cancel() {
+		abortActive(true);
+	}
 	onDestroy(cancel);
 
-	async function run(fetcher: (signal: AbortSignal) => Promise<T>, apply?: (value: T) => void) {
-		cancel();
+	async function run(
+		fetcher: (signal: AbortSignal) => Promise<T>,
+		apply?: (value: T) => void,
+		options?: { preserveCurrent?: boolean }
+	) {
+		abortActive(!options?.preserveCurrent);
 		const request = new AbortController();
 		controller = request;
 		loading = true;

@@ -53,8 +53,7 @@ func tagFeedbackBatchHandler(pool *pgxpool.Pool, notifier tagworker.Notifier) gi
 			Tag    string   `json:"tag"`
 			Action string   `json:"action"`
 		}
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 32<<10)
-		if !bindJSONOrAbort(c, &body) {
+		if !bindLimitedJSONOrAbort(c, &body, 32<<10) {
 			return
 		}
 		if !validMediaIDs(body.IDs) {

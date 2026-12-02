@@ -4,13 +4,13 @@
 	let { item } = $props<{ item: MediaPreviewItem }>();
 
 	const needsCrop = $derived(item.cropped);
+	const aspectRatioStyle = $derived(
+		item.width > 0 && item.height > 0 ? `aspect-ratio:${item.width}/${item.height}` : undefined
+	);
 </script>
 
 <a href={`/media/${item.id}`} class="group relative block">
-	<div
-		class="relative w-full overflow-hidden rounded-md"
-		style={`aspect-ratio:${item.width}/${item.height}`}
-	>
+	<div class="relative w-full overflow-hidden rounded-md" style={aspectRatioStyle}>
 		<img
 			src={item.url}
 			alt={'media ' + item.id}

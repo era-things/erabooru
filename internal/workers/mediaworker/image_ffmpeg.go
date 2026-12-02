@@ -14,6 +14,12 @@ import (
 )
 
 func ingestImageWithFFmpeg(ctx context.Context, src, format string) (width, height int, preview []byte, err error) {
+	return ingestImageWithHEIFConverter(ctx, src, format, func() (string, error) {
+		return exec.LookPath("heif-convert")
+	})
+}
+
+func ingestImageWithHEIFConverter(ctx context.Context, src, format string, lookPath func() (string, error)) (width, height int, preview []byte, err error) {
 	width, height, err = probeImage(ctx, src)
 	if err == nil {
 		preview, err = ffmpegPreview(ctx, src, "")
@@ -23,9 +29,9 @@ func ingestImageWithFFmpeg(ctx context.Context, src, format string) (width, heig
 	}
 
 	// Older FFmpeg releases cannot decode some HEIF/AVIF containers.
-	converter, lookupErr := exec.LookPath("heif-convert")
+	converter, lookupErr := lookPath()
 	if lookupErr != nil {
-		return 0, 0, nil, fmt.Errorf("%s image requires a HEIF-capable decoder: %w", format, err)
+		return 0, 0, nil, missingHEIFConverterError(format, err)
 	}
 	dir, dirErr := os.MkdirTemp("", "erabooru-heif-")
 	if dirErr != nil {
@@ -66,7 +72,7 @@ func probeImage(ctx context.Context, src string) (int, int, error) {
 		return 0, 0, fmt.Errorf("read ffprobe image metadata: %w", err)
 	}
 	if len(result.Frames) == 0 || result.Frames[0].Width <= 0 || result.Frames[0].Height <= 0 {
-		return 0, 0, errors.New("ffprobe could not decode an image frame")
+		return 0, 0, processing.PermanentMedia(errors.New("ffprobe could not decode an image frame"))
 	}
 	frame := result.Frames[0]
 	for _, data := range frame.SideData {
@@ -83,7 +89,19 @@ func decodeCommandError(ctx context.Context, operation string, err error) error 
 	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && len(exit.Stderr) > 0 {
-		return fmt.Errorf("%s: %w: %s", operation, err, strings.TrimSpace(string(exit.Stderr)))
+		stderr := strings.TrimSpace(string(exit.Stderr))
+		wrapped := fmt.Errorf("%s: %w: %s", operation, err, stderr)
+		if processing.IsPermanentFFmpegStderr(stderr) {
+			return processing.PermanentMedia(wrapped)
+		}
+		return wrapped
 	}
 	return fmt.Errorf("%s: %w", operation, err)
+}
+
+func missingHEIFConverterError(format string, err error) error {
+	if errors.Is(err, processing.ErrPermanentMedia) {
+		return processing.PermanentMedia(fmt.Errorf("%s image requires a HEIF-capable decoder: %w", format, err))
+	}
+	return err
 }

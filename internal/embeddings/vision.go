@@ -37,6 +37,30 @@ func VisionEmbeddingsRGB24(frames [][]byte) ([][]float32, error) {
 	if !Ready() {
 		return nil, ErrInitializing
 	}
+	normalized := make([][]float32, len(frames))
+	for i, frame := range frames {
+		tensor, err := NormalizeVisionFrame(frame)
+		if err != nil {
+			return nil, err
+		}
+		normalized[i] = tensor
+	}
+	return VisionEmbeddingsNormalized(normalized)
+}
+
+// NormalizeVisionFrame converts an RGB24 frame into a planar model tensor outside inference admission.
+func NormalizeVisionFrame(raw []byte) ([]float32, error) {
+	if !Ready() {
+		return nil, ErrInitializing
+	}
+	return normalizeRGB24(raw, InputSpatialSize())
+}
+
+// VisionEmbeddingsNormalized runs the vision model over pre-normalized CHW float32 frames.
+func VisionEmbeddingsNormalized(frames [][]float32) ([][]float32, error) {
+	if !Ready() {
+		return nil, ErrInitializing
+	}
 	modelMu.RLock()
 	defer modelMu.RUnlock()
 	if !Ready() {
@@ -46,12 +70,16 @@ func VisionEmbeddingsRGB24(frames [][]byte) ([][]float32, error) {
 		return nil, fmt.Errorf("vision embedding batch is empty")
 	}
 	size := InputSpatialSize()
+	if size <= 0 {
+		return nil, processing.PermanentMedia(fmt.Errorf("invalid vision input size %d", size))
+	}
 	frameElems := 3 * size * size
 	pixels := make([]float32, len(frames)*frameElems)
 	for i, frame := range frames {
-		if err := writeNormalizedRGB24(pixels[i*frameElems:(i+1)*frameElems], frame, size); err != nil {
-			return nil, err
+		if len(frame) != frameElems {
+			return nil, processing.PermanentMedia(fmt.Errorf("unexpected normalized tensor length %d (expected %d)", len(frame), frameElems))
 		}
+		copy(pixels[i*frameElems:(i+1)*frameElems], frame)
 	}
 	return runVisionModelBatch(pixels, size, len(frames))
 }
@@ -68,11 +96,11 @@ func PrepareImageFile(path string, S int) ([]byte, error) {
 
 func writeNormalizedRGB24(dst []float32, raw []byte, S int) error {
 	if S <= 0 {
-		return fmt.Errorf("invalid vision input size %d", S)
+		return processing.PermanentMedia(fmt.Errorf("invalid vision input size %d", S))
 	}
 	expected := 3 * S * S
 	if len(raw) != expected || len(dst) != expected {
-		return fmt.Errorf("unexpected raw buffer length %d (expected %d)", len(raw), expected)
+		return processing.PermanentMedia(fmt.Errorf("unexpected raw buffer length %d (expected %d)", len(raw), expected))
 	}
 
 	planeSize := S * S
@@ -89,7 +117,7 @@ func writeNormalizedRGB24(dst []float32, raw []byte, S int) error {
 
 func normalizeRGB24(raw []byte, S int) ([]float32, error) {
 	if S <= 0 {
-		return nil, fmt.Errorf("invalid vision input size %d", S)
+		return nil, processing.PermanentMedia(fmt.Errorf("invalid vision input size %d", S))
 	}
 	pix := make([]float32, 3*S*S)
 	if err := writeNormalizedRGB24(pix, raw, S); err != nil {
@@ -100,7 +128,7 @@ func normalizeRGB24(raw []byte, S int) ([]float32, error) {
 
 func runVisionModelBatch(pix []float32, S, batch int) ([][]float32, error) {
 	if S <= 0 {
-		return nil, fmt.Errorf("invalid vision input size %d", S)
+		return nil, processing.PermanentMedia(fmt.Errorf("invalid vision input size %d", S))
 	}
 	if batch <= 0 || len(pix) != batch*3*S*S {
 		return nil, fmt.Errorf("unexpected tensor length %d for batch %d", len(pix), batch)

@@ -5,6 +5,7 @@
 	import type { MediaPreviewItem, ProcessingStatus } from '$lib/types/media';
 	import { isProcessing } from '$lib/utils/mediaLifecycle';
 	import { toMediaPreview } from '$lib/utils/media_utils';
+	import { createPoller } from '$lib/utils/polling.svelte';
 	import formats from '$lib/media-formats.json';
 
 	const supportedTypes = formats.flatMap((format) => format.types);
@@ -40,12 +41,44 @@
 	);
 	const previews = $derived(uploaded.flatMap((item) => (item.preview ? [item.preview] : [])));
 
-	const progress = new AbortController();
-	let checkTimer: ReturnType<typeof setTimeout> | undefined;
-	let checking = false;
+	let destroyed = false;
 	onDestroy(() => {
-		progress.abort();
-		clearTimeout(checkTimer);
+		destroyed = true;
+	});
+
+	function pendingIds() {
+		return uploaded
+			.filter((item) => item.status !== 'missing' && isProcessing(item.status))
+			.map((item) => item.id);
+	}
+
+	const poller = createPoller<boolean>({
+		intervalMs: 1500,
+		poll: async (signal) => {
+			const pending = pendingIds();
+			for (let i = 0; i < pending.length; i += MEDIA_BATCH_SIZE) {
+				const ids = pending.slice(i, i + MEDIA_BATCH_SIZE);
+				const requestedIds = new Set(ids);
+				const states = await fetchMediaIngestion(ids, signal);
+				if (signal.aborted) return false;
+				const byId = new Map(states.map((state) => [state.id, state]));
+				uploaded = uploaded.map((item) => {
+					if (!requestedIds.has(item.id)) return item;
+					const state = byId.get(item.id);
+					return {
+						...item,
+						status: state?.status ?? 'missing',
+						preview: state?.status === 'ready' ? toMediaPreview(state) : undefined
+					};
+				});
+			}
+			checkError = false;
+			return pendingIds().length > 0;
+		},
+		onData: (hasPending) => hasPending,
+		onError: () => {
+			checkError = true;
+		}
 	});
 
 	function isSupportedFile(file: File): boolean {
@@ -55,59 +88,23 @@
 		return dot >= 0 && supportedExtensions.has(file.name.slice(dot + 1).toLowerCase());
 	}
 
-	function scheduleCheck() {
-		if (checking || checkTimer !== undefined || checkError || progress.signal.aborted) return;
-		if (!uploaded.some((item) => item.status !== 'missing' && isProcessing(item.status))) return;
-		checkTimer = setTimeout(() => {
-			checkTimer = undefined;
-			void checkPreviews();
-		}, 1500);
-	}
-
-	async function checkPreviews() {
-		if (checking || progress.signal.aborted) return;
-		checking = true;
+	function scheduleCheck(immediate = false) {
+		if (destroyed || !pendingIds().length) return;
 		checkError = false;
-		const pending = uploaded.filter(
-			(item) => item.status !== 'missing' && isProcessing(item.status)
-		);
-		try {
-			for (let i = 0; i < pending.length; i += MEDIA_BATCH_SIZE) {
-				const batch = pending.slice(i, i + MEDIA_BATCH_SIZE);
-				const requested = new Set(batch);
-				const states = await fetchMediaIngestion(
-					batch.map((item) => item.id),
-					progress.signal
-				);
-				if (progress.signal.aborted) return;
-				const byId = new Map(states.map((state) => [state.id, state]));
-				uploaded = uploaded.map((item) => {
-					if (!requested.has(item)) return item;
-					const state = byId.get(item.id);
-					return {
-						...item,
-						status: state?.status ?? 'missing',
-						preview: state?.status === 'ready' ? toMediaPreview(state) : undefined
-					};
-				});
-			}
-		} catch {
-			if (!progress.signal.aborted) checkError = true;
-		} finally {
-			checking = false;
-			scheduleCheck();
+		if (!poller.active || immediate) {
+			void poller.start(immediate ? 0 : 1500);
 		}
 	}
 
 	async function upload(files: File[]) {
-		if (!files.length || progress.signal.aborted) return;
+		if (!files.length || destroyed) return;
 		pendingFiles.push(...files);
 		if (uploading) return;
 		uploading = true;
 		failures = [];
 		skipped = 0;
 		async function uploadNext() {
-			while (pendingFiles.length && !progress.signal.aborted) {
+			while (pendingFiles.length && !destroyed) {
 				const file = pendingFiles.shift()!;
 				if (!isSupportedFile(file)) {
 					failures.push(`${file.name} (unsupported format)`);
@@ -115,7 +112,7 @@
 				}
 				try {
 					const { id, existed } = await uploadMedia(file);
-					if (progress.signal.aborted) return;
+					if (destroyed) return;
 					if (existed) {
 						skipped++;
 						continue;
@@ -126,7 +123,7 @@
 					];
 					scheduleCheck();
 				} catch {
-					if (!progress.signal.aborted) failures.push(file.name);
+					if (!destroyed) failures.push(file.name);
 				}
 			}
 		}
@@ -247,7 +244,7 @@
 {#if checkError}
 	<div class="mt-4 flex items-center gap-2 text-sm text-red-600">
 		<p role="alert">Could not check upload progress.</p>
-		<button type="button" class="underline" onclick={checkPreviews}>Retry</button>
+		<button type="button" class="underline" onclick={() => scheduleCheck(true)}>Retry</button>
 	</div>
 {/if}
 

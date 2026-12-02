@@ -4,10 +4,23 @@ package processing
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/cshum/vipsgen/vips"
 )
+
+func wrapVipsError(operation string, err error) error {
+	if err == nil {
+		return nil
+	}
+	wrapped := fmt.Errorf("%s: %w", operation, err)
+	msg := err.Error()
+	if strings.Contains(msg, "Corrupt JPEG data") || strings.Contains(msg, "VipsJpeg") {
+		return PermanentMedia(wrapped)
+	}
+	return wrapped
+}
 
 var vipsOnce sync.Once
 
@@ -95,7 +108,7 @@ func IngestImageWithVips(srcPath string, previewMaxDim int) (width, height int, 
 		FailOn: vips.FailOnError,
 	})
 	if err != nil {
-		return 0, 0, nil, fmt.Errorf("vips preview thumbnail: %w", err)
+		return 0, 0, nil, wrapVipsError("vips preview thumbnail", err)
 	}
 	rgb, err := prepareVipsSRGB(thumb)
 	if err != nil {
@@ -121,7 +134,7 @@ func finalizeSquareRGB24(img *vips.Image, size int) ([]byte, error) {
 	}
 	defer rgb.Close()
 	if rgb.Width() != size || rgb.Height() != size {
-		return nil, fmt.Errorf("unexpected thumbnail size %dx%d (expected %d)", rgb.Width(), rgb.Height(), size)
+		return nil, PermanentMedia(fmt.Errorf("unexpected thumbnail size %dx%d (expected %d)", rgb.Width(), rgb.Height(), size))
 	}
 	raw, err := rgb.RawsaveBuffer(nil)
 	if err != nil {
@@ -134,7 +147,7 @@ func finalizeSquareRGB24(img *vips.Image, size int) ([]byte, error) {
 func ThumbnailSquareRGB24(buf []byte, size int) ([]byte, error) {
 	ensureVips()
 	if size <= 0 {
-		return nil, fmt.Errorf("invalid vision input size %d", size)
+		return nil, PermanentMedia(fmt.Errorf("invalid vision input size %d", size))
 	}
 	img, err := vips.NewThumbnailBuffer(buf, size, &vips.ThumbnailBufferOptions{
 		Height: size,
@@ -143,7 +156,7 @@ func ThumbnailSquareRGB24(buf []byte, size int) ([]byte, error) {
 		FailOn: vips.FailOnError,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("vips thumbnail: %w", err)
+		return nil, wrapVipsError("vips thumbnail", err)
 	}
 	return finalizeSquareRGB24(img, size)
 }
@@ -153,7 +166,7 @@ func ThumbnailSquareRGB24(buf []byte, size int) ([]byte, error) {
 func ThumbnailSquareRGB24File(path string, size int) ([]byte, error) {
 	ensureVips()
 	if size <= 0 {
-		return nil, fmt.Errorf("invalid vision input size %d", size)
+		return nil, PermanentMedia(fmt.Errorf("invalid vision input size %d", size))
 	}
 	img, err := vips.NewThumbnail(path, size, &vips.ThumbnailOptions{
 		Height: size,
@@ -162,7 +175,7 @@ func ThumbnailSquareRGB24File(path string, size int) ([]byte, error) {
 		FailOn: vips.FailOnError,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("vips thumbnail: %w", err)
+		return nil, wrapVipsError("vips thumbnail", err)
 	}
 	return finalizeSquareRGB24(img, size)
 }
