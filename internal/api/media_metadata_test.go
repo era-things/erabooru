@@ -39,7 +39,7 @@ func TestMetadataImportLimitsAndChecksum(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := gin.New()
-			r.POST("/import", importTagsHandler(nil, nil, config.MetadataImportLimits{
+			r.POST("/import", importMetadataHandler(nil, nil, config.MetadataImportLimits{
 				Compressed: int64(tc.compressed), Expanded: int64(tc.expanded),
 			}))
 			req := httptest.NewRequest(http.MethodPost, "/import", bytes.NewReader(tc.body))

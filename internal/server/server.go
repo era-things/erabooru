@@ -87,10 +87,6 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	river.AddWorker(workers, &tagworker.RebuildWorker{
 		DB:     pool,
 		Runner: tagRunner,
-		ActiveProfile: func() (string, int) {
-			p := engine.ActiveProfile()
-			return p.ID, p.Dimensions
-		},
 	})
 	river.AddWorker(workers, &mediaworker.CleanupWorker{Store: store, DB: pool})
 	river.AddWorker(workers, &mediaworker.RepairWorker{Store: store, DB: pool, TagSync: tagRunner, EmbedEnabled: engine.Available()})
@@ -133,7 +129,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	api.RegisterTagRoutes(r, pool, engine, vectorStore)
 	api.RegisterAdminRoutes(r, pool, riverClient, tagRunner, cfg.MetadataImport)
 	api.RegisterSettingsRoutes(r, pool, filterCache)
-	api.RegisterTagLearningRoutes(r, pool, riverClient, tagRunner, tagScorer, engine)
+	api.RegisterTagLearningRoutes(r, pool, riverClient, tagRunner, tagScorer)
 	api.RegisterStaticRoutes(r, cfg.DevMode)
 
 	s := &Server{

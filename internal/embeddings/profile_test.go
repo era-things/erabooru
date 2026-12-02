@@ -3,6 +3,7 @@ package embed
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -20,6 +21,9 @@ func TestProfileIdentifiesWeightsAndPreprocessing(t *testing.T) {
 	}
 	if !strings.HasPrefix(first.ID, "embed-") || first.Dimensions != 512 || first.ImageSize != 224 {
 		t.Fatalf("invalid profile: %+v", first)
+	}
+	if got := first.CompatibleIDs(); !slices.Equal(got, []string{first.ID, "siglip2-" + strings.TrimPrefix(first.ID, "embed-")}) {
+		t.Fatalf("unexpected compatible IDs: %v", got)
 	}
 	again, err := buildProfile(dir, 224, 512, nil)
 	if err != nil {

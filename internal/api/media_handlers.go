@@ -539,8 +539,5 @@ func mediaURL(id, generation string, preview bool) string {
 	if preview {
 		base = "/files/previews/" + id
 	}
-	if generation != "" {
-		return base + "?g=" + generation
-	}
-	return base
+	return base + "?g=" + generation
 }

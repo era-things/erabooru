@@ -30,7 +30,4 @@ func TestMediaURLIncludesGeneration(t *testing.T) {
 	if got := mediaURL("abc", "gen1", false); got != "/files/originals/abc?g=gen1" {
 		t.Fatalf("original url=%q", got)
 	}
-	if got := mediaURL("abc", "", false); got != "/files/originals/abc" {
-		t.Fatalf("unversioned original url=%q", got)
-	}
 }

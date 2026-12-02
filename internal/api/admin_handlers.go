@@ -34,8 +34,8 @@ func RegisterAdminRoutes(r *gin.Engine, pool *pgxpool.Pool, client *river.Client
 		c.JSON(http.StatusAccepted, gin.H{"job_id": result.Job.ID, "state": result.Job.State})
 	})
 	r.GET("/api/admin/regenerate/:job", repairStatusHandler(client))
-	r.GET("/api/admin/export-tags", exportTagsHandler(pool))
-	r.POST("/api/admin/import-tags", importTagsHandler(pool, notifier, limits))
+	r.GET("/api/admin/metadata", exportMetadataHandler(pool))
+	r.POST("/api/admin/metadata", importMetadataHandler(pool, notifier, limits))
 }
 
 func repairStatusHandler(client *river.Client[pgx.Tx]) gin.HandlerFunc {
@@ -65,13 +65,13 @@ type metadataHeader struct {
 	CreatedAt time.Time `json:"createdAt"`
 }
 
-func exportTagsHandler(pool *pgxpool.Pool) gin.HandlerFunc {
+func exportMetadataHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var gz *gzip.Writer
 		var enc *json.Encoder
 		start := func() error {
 			c.Header("Content-Type", "application/gzip")
-			c.Header("Content-Disposition", "attachment; filename=\"tags_export.ndjson.gz\"")
+			c.Header("Content-Disposition", "attachment; filename=\"metadata.ndjson.gz\"")
 			c.Header("Cache-Control", "no-store")
 			gz = gzip.NewWriter(c.Writer)
 			enc = json.NewEncoder(gz)
@@ -110,7 +110,7 @@ func exportTagsHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 	}
 }
 
-func importTagsHandler(pool *pgxpool.Pool, notifier tagworker.Notifier, limits config.MetadataImportLimits) gin.HandlerFunc {
+func importMetadataHandler(pool *pgxpool.Pool, notifier tagworker.Notifier, limits config.MetadataImportLimits) gin.HandlerFunc {
 	limits = limits.WithDefaults()
 	return func(c *gin.Context) {
 		restored, status, err := importMetadata(c, pool, limits)

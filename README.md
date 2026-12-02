@@ -30,18 +30,6 @@ Use `make dev-watch` to also rebuild and restart the Go backend when its source 
 Development dependencies are installed into a Docker volume and refreshed only when
 `package-lock.json` changes. Caddy remains the development proxy so request paths match production.
 
-## Upgrading an existing installation
-
-The app upgrades schema v6 from `main` and schemas v12 and v13 to v14 on startup.
-Stop the old app and back up the PostgreSQL database and media volume before
-starting the new app with the same volumes. The upgrade retains collection
-metadata, tags, feedback, filters, and queued media work, and moves flat media
-files into shards. Rollback to `main` requires restoring both backups.
-
-The v6 upgrade converts usable embeddings to half precision, keeps their
-profile IDs, and schedules classifier refits. If an old embedding has an
-invalid width or norm, **Settings → Repair media processing** can regenerate it.
-
 ## Prod source launch
 Run `make prod` (or `make prod-pull` to run pre-built images):
 * It builds and launches the production stack (`caddy`, `db`, `app`). Make sure `.env` exists beforehand (e.g. copy `.env.example` or run `make setup-env`) and edit it if needed.
@@ -75,8 +63,8 @@ Media processing and server runtime behavior can be tuned with these environment
 | `VECTOR_SEARCH_CACHE` | Use an in-memory vector cache for similarity search and tag review | `false` |
 | `EMBEDDING_BATCH_SIZE` | Maximum shared image/video inference batch | `4` |
 | `EMBEDDING_BATCH_TARGET_MS` | Adaptive batch execution target, not a hard deadline | `150` |
-| `METADATA_IMPORT_COMPRESSED_MIB` | Maximum compressed metadata archive size in MiB for `POST /api/admin/import-tags` | `64` |
-| `METADATA_IMPORT_EXPANDED_MIB` | Maximum expanded metadata archive size in MiB for `POST /api/admin/import-tags` | `512` |
+| `METADATA_IMPORT_COMPRESSED_MIB` | Maximum compressed metadata archive size in MiB for `POST /api/admin/metadata` | `64` |
+| `METADATA_IMPORT_EXPANDED_MIB` | Maximum expanded metadata archive size in MiB for `POST /api/admin/metadata` | `512` |
 | `DEV_MODE` | Disable immutable file cache headers during local development | `false` |
 
 Text searches take priority over background embeddings. New background inference

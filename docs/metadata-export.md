@@ -1,8 +1,7 @@
 # User metadata export and import
 
-Settings exports a gzip-compressed NDJSON archive through
-`GET /api/admin/export-tags`; restore it with `POST /api/admin/import-tags`.
-The existing filename and endpoints are retained for compatibility.
+Settings downloads `metadata.ndjson.gz`, a gzip-compressed NDJSON archive, through
+`GET /api/admin/metadata`. Restore it with `POST /api/admin/metadata`.
 
 Version 3 starts with a header containing `version` and `createdAt`. Each following
 record contains only source metadata:

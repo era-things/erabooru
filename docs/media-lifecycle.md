@@ -28,8 +28,7 @@ publication holds that lock.
 Repair ignores staging files. Worker completions and errors also check the media
 generation and reject changes to terminal states.
 
-`internal/db/schema.sql` defines schema version 14. Databases on version 6
-(`main`), 12, or 13 upgrade on startup. Interrupted processes can
+`internal/db/schema.sql` defines schema version 14. Interrupted processes can
 leave application status behind River's final job state; the repair action
 recovers rows once no active River job remains.
 
@@ -39,14 +38,8 @@ scan reports how many ingestion, embedding, and cleanup jobs it queued.
 Those jobs run independently after the scan.
 
 The media volume stores originals and previews in two-character shards of the
-content ID. Stop older app instances before upgrading a shared volume.
-Startup moves flat-layout files into their shards and resumes
-after a partial migration. If the same ID exists in both layouts with
-different bytes, startup reports both paths and preserves both copies.
-To roll back to an older release that expects a flat layout, stop all app
-instances and back up the volume before moving each shard's files back to its
-`originals` or `previews` directory. Resolve any duplicate paths before
-restarting the older release.
+content ID. Use the generation-stamped file URLs returned by the API. A missing
+or stale generation returns 404.
 
 `/health` reports HTTP liveness. `/ready` returns 204 once PostgreSQL and any
 enabled embedding model are ready, and 503 while they are unavailable.

@@ -1,19 +1,15 @@
 package storage
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/gofrs/flock"
 	"github.com/zeebo/xxh3"
 )
 
@@ -37,14 +33,6 @@ func New(root string) (*Store, error) {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, err
 		}
-	}
-	if err := withStorageLock(context.Background(), filepath.Join(root, ".layout.lock"), func() error {
-		if err := migrateFlatDir(s.originals); err != nil {
-			return err
-		}
-		return migrateFlatDir(s.previews)
-	}); err != nil {
-		return nil, err
 	}
 	if err := s.SweepIncoming(context.Background(), DefaultIncomingMaxAge); err != nil {
 		return nil, err
@@ -195,104 +183,29 @@ func (s *Store) WalkOriginals(ctx context.Context, fn func(id string) error) err
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if entry.IsDir() {
-			prefix := entry.Name()
-			if len(prefix) != 2 || !isLowerHex(prefix) {
-				continue
-			}
-			subEntries, err := os.ReadDir(filepath.Join(s.originals, entry.Name()))
-			if err != nil {
+		if !entry.IsDir() {
+			continue
+		}
+		prefix := entry.Name()
+		if len(prefix) != 2 || !isLowerHex(prefix) {
+			continue
+		}
+		subEntries, err := os.ReadDir(filepath.Join(s.originals, entry.Name()))
+		if err != nil {
+			return err
+		}
+		for _, sub := range subEntries {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			for _, sub := range subEntries {
-				if err := ctx.Err(); err != nil {
+			if sub.Type().IsRegular() && ValidMediaID(sub.Name()) && strings.HasPrefix(sub.Name(), prefix) {
+				if err := fn(sub.Name()); err != nil {
 					return err
 				}
-				if sub.Type().IsRegular() && ValidMediaID(sub.Name()) && strings.HasPrefix(sub.Name(), prefix) {
-					if err := fn(sub.Name()); err != nil {
-						return err
-					}
-				}
-			}
-			continue
-		}
-		if entry.Type().IsRegular() && !strings.HasPrefix(entry.Name(), ".incoming-") {
-			if err := fn(entry.Name()); err != nil {
-				return err
 			}
 		}
 	}
 	return nil
-}
-
-func migrateFlatDir(dir string) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if !entry.Type().IsRegular() || !ValidMediaID(entry.Name()) {
-			continue
-		}
-		oldPath := filepath.Join(dir, entry.Name())
-		target := filepath.Join(dir, shardSubpath(entry.Name()))
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		if info, err := os.Lstat(target); err == nil {
-			if !info.Mode().IsRegular() {
-				return fmt.Errorf("storage migration conflict: %s is not a regular file", target)
-			}
-			equal, err := sameContents(oldPath, target)
-			if err != nil {
-				return err
-			}
-			if !equal {
-				return fmt.Errorf("storage migration conflict: %s and %s differ", oldPath, target)
-			}
-			if err := os.Remove(oldPath); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-			continue
-		} else if !os.IsNotExist(err) {
-			return err
-		}
-		if err := os.Rename(oldPath, target); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func sameContents(first, second string) (bool, error) {
-	hash := func(path string) ([]byte, error) {
-		f, err := os.Open(path)
-		if err != nil {
-			return nil, err
-		}
-		defer f.Close()
-		h := sha256.New()
-		_, err = io.Copy(h, f)
-		return h.Sum(nil), err
-	}
-	a, err := hash(first)
-	if err != nil {
-		return false, err
-	}
-	b, err := hash(second)
-	return bytes.Equal(a, b), err
-}
-
-func withStorageLock(ctx context.Context, path string, fn func() error) error {
-	lock := flock.New(path)
-	locked, err := lock.TryLockContext(ctx, 10*time.Millisecond)
-	if err != nil {
-		return err
-	}
-	if !locked {
-		return ctx.Err()
-	}
-	return errors.Join(fn(), lock.Close())
 }
 
 type contextReader struct {

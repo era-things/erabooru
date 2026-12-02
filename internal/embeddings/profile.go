@@ -12,7 +12,6 @@ import (
 
 const (
 	canonicalImagePreprocessing = "preview512-center-crop-srgb-black-alpha-rgb-minus1-plus1-v1"
-	legacyVipsPreprocessing     = "vips-preview512-downsize-center-crop-srgb-black-alpha-rgb-minus1-plus1-v2"
 	canonicalVideoAggregation   = "uniform-samples-5-8-12-16-letterbox-black-mean-l2-v1"
 )
 
@@ -82,8 +81,7 @@ func (p Profile) ForImageSize(size int) Profile {
 	return p
 }
 
-// CompatibleIDs includes the v6 and v12 identifiers generated from the same model
-// files, input shape and video aggregation contract.
+// CompatibleIDs includes the old siglip2 prefix for the same model and preprocessing.
 func (p Profile) CompatibleIDs() []string {
 	if p.ID == "" {
 		return nil
@@ -91,9 +89,7 @@ func (p Profile) CompatibleIDs() []string {
 	if p.VisionSHA256 == "" || p.ImagePreprocessing != canonicalImagePreprocessing {
 		return []string{p.ID}
 	}
-	ids := []string{p.ID, p.fingerprint("siglip2-")}
-	p.ImagePreprocessing = legacyVipsPreprocessing
-	return append(ids, p.fingerprint("siglip2-"))
+	return []string{p.ID, p.fingerprint("siglip2-")}
 }
 
 func (p Profile) fingerprint(prefix string) string {

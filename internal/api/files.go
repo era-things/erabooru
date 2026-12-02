@@ -32,9 +32,14 @@ func serveMediaFile(pool *pgxpool.Pool, store *storage.Store, fileCache *lruCach
 		if !ok {
 			return
 		}
+		requestedGeneration := c.Query("g")
+		if requestedGeneration == "" {
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
 		var format, generation, status string
 		if !devMode && fileCache != nil {
-			if cached, hit := fileCache.get(id); hit {
+			if cached, hit := fileCache.get(id); hit && cached.generation == requestedGeneration {
 				format, generation, status = cached.format, cached.generation, "ready"
 			}
 		}
@@ -49,7 +54,11 @@ func serveMediaFile(pool *pgxpool.Pool, store *storage.Store, fileCache *lruCach
 				abortInternalError(c, "look up file "+id, err)
 				return
 			}
-			if !devMode && fileCache != nil && status == "ready" && generation != "" {
+			if generation != requestedGeneration {
+				c.AbortWithStatus(http.StatusNotFound)
+				return
+			}
+			if !devMode && fileCache != nil && status == "ready" {
 				fileCache.put(id, cachedMediaFile{format: format, generation: generation})
 			}
 		}
@@ -88,7 +97,7 @@ func serveMediaFile(pool *pgxpool.Pool, store *storage.Store, fileCache *lruCach
 		cacheControl := "no-cache"
 		if devMode {
 			cacheControl = "no-store"
-		} else if status == "ready" && generation != "" && c.Query("g") == generation {
+		} else if status == "ready" {
 			// Both originals and ready previews are immutable for a given generation.
 			cacheControl = "private, max-age=31536000, immutable"
 		}

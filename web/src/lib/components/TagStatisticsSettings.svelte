@@ -8,7 +8,6 @@
 	const activeStates = new Set(['available', 'pending', 'running', 'retryable', 'scheduled']);
 
 	let status = $state<TagStatisticsStatus | null>(null);
-	let legacyProfile = $state('');
 	let pollError = $state('');
 	const rebuildRequest = createRequest<void>();
 	const active = $derived(status !== null && activeStates.has(status.state));
@@ -37,11 +36,9 @@
 	function rebuild() {
 		if (starting || active) return;
 		pollError = '';
-		const selectedLegacy = legacyProfile;
 		void rebuildRequest.run(
-			(signal) => rebuildTagStatistics(selectedLegacy, signal),
+			(signal) => rebuildTagStatistics(signal),
 			() => {
-				legacyProfile = '';
 				void poller.start();
 			}
 		);
@@ -54,20 +51,6 @@
 		Tag recommendations update automatically as you edit your collection. Rebuild to train the
 		classifiers again using your current tags and feedback.
 	</p>
-	{#if status && status.legacy_embeddings > 0 && status.active_profile}
-		<label class="block text-sm">
-			<input
-				type="checkbox"
-				checked={legacyProfile === status.active_profile}
-				disabled={active || starting}
-				onchange={(event) => {
-					legacyProfile = event.currentTarget.checked ? (status?.active_profile ?? '') : '';
-				}}
-			/>
-			Include {status.legacy_embeddings} older embeddings in training. I confirm they were all created
-			with the current model and preprocessing.
-		</label>
-	{/if}
 	<button
 		class="rounded border px-3 py-1 disabled:opacity-50"
 		disabled={starting || active || !status}

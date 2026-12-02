@@ -130,7 +130,11 @@ func TestLifecycleRetryDeletionAndReupload(t *testing.T) {
 		}
 	}
 	checkExists(http.StatusOK) // Queued originals already count as uploaded.
-	fileURL := "/files/originals/" + strings.ToUpper(id)
+	generation, status, err := db.MediaLifecycle(ctx, pool, id)
+	if err != nil || status != "queued" {
+		t.Fatalf("queued: %s %v", status, err)
+	}
+	fileURL := "/files/originals/" + strings.ToUpper(id) + "?g=" + generation
 	req := httptest.NewRequest(http.MethodGet, fileURL, nil)
 	req.Header.Set("Range", "bytes=0-4")
 	ranged := httptest.NewRecorder()
@@ -149,10 +153,6 @@ func TestLifecycleRetryDeletionAndReupload(t *testing.T) {
 	}
 	if response := request(http.MethodHead, "/api/media/00000000000000000000000000000000", nil); response.Code != http.StatusNotFound {
 		t.Fatalf("missing media existence: %d", response.Code)
-	}
-	generation, status, err := db.MediaLifecycle(ctx, pool, id)
-	if err != nil || status != "queued" {
-		t.Fatalf("queued: %s %v", status, err)
 	}
 	detail := request(http.MethodGet, "/api/media/"+id, nil)
 	if detail.Code != 200 {
@@ -358,9 +358,13 @@ func TestLifecycleRetryDeletionAndReupload(t *testing.T) {
 	if immutablePrev.Code != http.StatusOK || immutablePrev.Header().Get("Cache-Control") != "private, max-age=31536000, immutable" {
 		t.Fatalf("immutable preview: code=%d cc=%q", immutablePrev.Code, immutablePrev.Header().Get("Cache-Control"))
 	}
-	noGenOrig := request(http.MethodGet, "/files/originals/"+id, nil)
-	if noGenOrig.Code != http.StatusOK || noGenOrig.Header().Get("Cache-Control") != "no-cache" {
-		t.Fatalf("unversioned original: code=%d cc=%q", noGenOrig.Code, noGenOrig.Header().Get("Cache-Control"))
+	for _, kind := range []string{"originals", "previews"} {
+		for _, suffix := range []string{"", "?g=" + generation} {
+			path := "/files/" + kind + "/" + id + suffix
+			if response := request(http.MethodGet, path, nil); response.Code != http.StatusNotFound {
+				t.Fatalf("file request for missing or stale generation %s: %d", path, response.Code)
+			}
+		}
 	}
 	if response := request(http.MethodDelete, "/api/media/"+id, nil); response.Code != http.StatusNoContent {
 		t.Fatalf("delete cached media: %d", response.Code)

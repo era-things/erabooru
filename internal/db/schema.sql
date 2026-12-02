@@ -88,9 +88,6 @@ CREATE TABLE IF NOT EXISTS media_embedding (
 CREATE INDEX IF NOT EXISTS media_embedding_sample
 	ON media_embedding(space_id, profile, media_id)
 	WHERE status = 'ready' AND value IS NOT NULL;
-CREATE INDEX IF NOT EXISTS media_embedding_legacy_ready_idx
-	ON media_embedding(space_id)
-	WHERE profile = '' AND status = 'ready';
 
 -- Coalesce each key to its latest change. MVCC keeps the row version visible to
 -- older snapshots, and no global counter is shared by embedding writers.

@@ -10,4 +10,4 @@ Background `tagworker.Runner` goroutines drain dirty tag statistics and pending 
 
 The trainer packs unit-normalized float32 features into one contiguous double precision matrix (`gonum/mat`), using L2 strength 0.01 and L-BFGS with eight history entries. Each fit allows 50 major iterations and 150 evaluations each of loss and gradient. Up to 8,192 positive rows are retained via reservoir sampling alongside all explicit rejections and weak contrast examples in memory.
 
-Older embeddings lack the producing profile fingerprint. They are excluded from both rankings until their profile is known. When all of them came from the current model and preprocessing, Settings provides a one-time option to record that provenance as part of a rebuild. Leave it unchecked for mixed or unknown provenance. New uploads and validated imports record their profile automatically.
+New uploads and validated imports record their embedding profile automatically. Both rankings require embeddings with a known profile.

@@ -60,26 +60,15 @@ func RefreshClassifierPool(ctx context.Context, pool *pgxpool.Pool) error {
 	})
 }
 
-func BeginClassifierRebuild(ctx context.Context, pool *pgxpool.Pool, id int64, legacyProfile string, legacyDims int) error {
+func BeginClassifierRebuild(ctx context.Context, pool *pgxpool.Pool, id int64) error {
 	return WithTx(ctx, pool, func(tx pgx.Tx) error {
 		// Serialize the rebuild with incremental statistics publication.
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsWorkerLock); err != nil {
 			return err
 		}
-		if legacyProfile != "" {
-			// Embedding writers hold a shared legacy lock before updating the state row.
-			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, legacyProfileLock); err != nil {
-				return err
-			}
-		}
 		var started bool
 		if err := tx.QueryRow(ctx, `SELECT classifier_rebuild_id IS NOT DISTINCT FROM $1 FROM tag_statistics_state FOR UPDATE`, id).Scan(&started); err != nil || started {
 			return err
-		}
-		if legacyProfile != "" {
-			if err := adoptLegacyProfileTx(ctx, tx, legacyProfile, legacyDims); err != nil {
-				return err
-			}
 		}
 		if err := rebuildTagStatisticsTx(ctx, tx); err != nil {
 			return err
@@ -92,64 +81,6 @@ func BeginClassifierRebuild(ctx context.Context, pool *pgxpool.Pool, id int64, l
 		}
 		return bumpTagScorerRevisionTx(ctx, tx)
 	})
-}
-
-func adoptLegacyProfileTx(ctx context.Context, tx pgx.Tx, legacyProfile string, legacyDims int) error {
-	expectedDims, err := resolveProfileDimensionsTx(ctx, tx, legacyProfile, legacyDims)
-	if err != nil {
-		return err
-	}
-	if expectedDims <= 0 {
-		return nil
-	}
-	if _, err := tx.Exec(ctx, `UPDATE media_embedding
-SET value=NULL, status='failed',
- error='Legacy embedding dimension does not match the active model. Use Repair media processing in Settings to regenerate it.'
-WHERE profile='' AND space_id='vision' AND status='ready' AND value IS NOT NULL AND vector_dims(value)<>$1`, expectedDims); err != nil {
-		return err
-	}
-	_, err = tx.Exec(ctx, `UPDATE media_embedding SET profile=$1
-WHERE profile='' AND space_id='vision' AND status='ready' AND value IS NOT NULL AND vector_dims(value)=$2`, legacyProfile, expectedDims)
-	return err
-}
-
-func resolveProfileDimensionsTx(ctx context.Context, tx pgx.Tx, profile string, requestedDims int) (int, error) {
-	var existingDims int
-	err := tx.QueryRow(ctx, `SELECT dimensions FROM embedding_profile WHERE space_id=$1 AND profile=$2`, DefaultEmbeddingSpace, profile).Scan(&existingDims)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return 0, err
-	}
-	if err == nil {
-		if requestedDims > 0 && requestedDims != existingDims {
-			return 0, fmt.Errorf("profile %q requires %d dimensions, got %d", profile, existingDims, requestedDims)
-		}
-		return existingDims, nil
-	}
-	if requestedDims > 0 {
-		if err := ensureEmbeddingProfileTx(ctx, tx, DefaultEmbeddingSpace, profile, requestedDims); err != nil {
-			return 0, err
-		}
-		return requestedDims, nil
-	}
-	rows, err := tx.Query(ctx, `SELECT DISTINCT vector_dims(value) FROM media_embedding
-WHERE space_id=$1 AND profile='' AND status='ready' AND value IS NOT NULL LIMIT 2`, DefaultEmbeddingSpace)
-	if err != nil {
-		return 0, err
-	}
-	dims, err := pgx.CollectRows(rows, pgx.RowTo[int])
-	if err != nil {
-		return 0, err
-	}
-	if len(dims) == 0 {
-		return 0, nil
-	}
-	if len(dims) > 1 {
-		return 0, errors.New("legacy embeddings have multiple dimensions; specify the active profile width")
-	}
-	if err := ensureEmbeddingProfileTx(ctx, tx, DefaultEmbeddingSpace, profile, dims[0]); err != nil {
-		return 0, err
-	}
-	return dims[0], nil
 }
 
 func FinishClassifierRebuild(ctx context.Context, pool *pgxpool.Pool, id int64) (bool, error) {

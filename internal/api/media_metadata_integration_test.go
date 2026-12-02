@@ -70,8 +70,8 @@ func TestMetadataExportImportRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := gin.New()
-	r.GET("/export", exportTagsHandler(pool))
-	r.POST("/import", importTagsHandler(pool, nil, config.MetadataImportLimits{}))
+	r.GET("/export", exportMetadataHandler(pool))
+	r.POST("/import", importMetadataHandler(pool, nil, config.MetadataImportLimits{}))
 	export := func() (int, map[string]metadataRecord) {
 		t.Helper()
 		res := httptest.NewRecorder()

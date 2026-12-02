@@ -103,3 +103,15 @@ func removeIfPresent(path string) error {
 	}
 	return err
 }
+
+func withStorageLock(ctx context.Context, path string, fn func() error) error {
+	lock := flock.New(path)
+	locked, err := lock.TryLockContext(ctx, 10*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	if !locked {
+		return ctx.Err()
+	}
+	return errors.Join(fn(), lock.Close())
+}

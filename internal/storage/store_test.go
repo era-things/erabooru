@@ -92,35 +92,33 @@ func TestStagedOriginalIsPrivateAndDiscardable(t *testing.T) {
 	}
 }
 
-func TestStoreShardingMigrationAndIncomingSweep(t *testing.T) {
+func TestStoreShardingAndIncomingSweep(t *testing.T) {
 	root := t.TempDir()
 	originalsDir := filepath.Join(root, "originals")
 	previewsDir := filepath.Join(root, "previews")
 	incomingDir := filepath.Join(root, ".incoming")
-	for _, dir := range []string{originalsDir, previewsDir, incomingDir} {
+	for _, dir := range []string{
+		filepath.Join(originalsDir, "ab"),
+		filepath.Join(originalsDir, "cd"),
+		filepath.Join(previewsDir, "ab"),
+		incomingDir,
+	} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	const (
-		legacyID   = "ab1234567890abcdef1234567890abcd"
-		conflictID = "cd1234567890abcdef1234567890abcd"
+		firstID  = "ab1234567890abcdef1234567890abcd"
+		secondID = "cd1234567890abcdef1234567890abcd"
 	)
-	if err := os.WriteFile(filepath.Join(originalsDir, legacyID), []byte("legacy-orig"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(originalsDir, "ab", firstID), []byte("orig-1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(previewsDir, legacyID), []byte("legacy-prev"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(previewsDir, "ab", firstID), []byte("prev-1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// A byte-identical duplicate can be consolidated safely.
-	if err := os.MkdirAll(filepath.Join(originalsDir, "cd"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(originalsDir, "cd", conflictID), []byte("new-orig"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(originalsDir, conflictID), []byte("new-orig"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(originalsDir, "cd", secondID), []byte("orig-2"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -142,24 +140,13 @@ func TestStoreShardingMigrationAndIncomingSweep(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	wantOrig := filepath.Join(originalsDir, "ab", legacyID)
-	if store.OriginalPath(legacyID) != wantOrig {
-		t.Fatalf("OriginalPath=%q want %q", store.OriginalPath(legacyID), wantOrig)
+	wantOrig := filepath.Join(originalsDir, "ab", firstID)
+	if store.OriginalPath(firstID) != wantOrig {
+		t.Fatalf("OriginalPath=%q want %q", store.OriginalPath(firstID), wantOrig)
 	}
-	if data, err := os.ReadFile(store.OriginalPath(legacyID)); err != nil || string(data) != "legacy-orig" {
-		t.Fatalf("migrated original=%q err=%v", data, err)
-	}
-	if data, err := os.ReadFile(store.PreviewPath(legacyID)); err != nil || string(data) != "legacy-prev" {
-		t.Fatalf("migrated preview=%q err=%v", data, err)
-	}
-	if _, err := os.Stat(filepath.Join(originalsDir, legacyID)); !os.IsNotExist(err) {
-		t.Fatalf("legacy flat original still exists: %v", err)
-	}
-	if data, err := os.ReadFile(store.OriginalPath(conflictID)); err != nil || string(data) != "new-orig" {
-		t.Fatalf("conflict target overwritten: %q %v", data, err)
-	}
-	if _, err := os.Stat(filepath.Join(originalsDir, conflictID)); !os.IsNotExist(err) {
-		t.Fatalf("legacy duplicate original not removed: %v", err)
+	wantPrev := filepath.Join(previewsDir, "ab", firstID)
+	if store.PreviewPath(firstID) != wantPrev {
+		t.Fatalf("PreviewPath=%q want %q", store.PreviewPath(firstID), wantPrev)
 	}
 
 	var walked []string
@@ -170,7 +157,7 @@ func TestStoreShardingMigrationAndIncomingSweep(t *testing.T) {
 		t.Fatal(err)
 	}
 	slices.Sort(walked)
-	if !slices.Equal(walked, []string{legacyID, conflictID}) {
+	if !slices.Equal(walked, []string{firstID, secondID}) {
 		t.Fatalf("WalkOriginals=%v", walked)
 	}
 
@@ -193,18 +180,5 @@ func TestStoreShardingMigrationAndIncomingSweep(t *testing.T) {
 	}
 	if _, err := staged.Install(); err != nil {
 		t.Fatalf("sweep removed an active upload: %v", err)
-	}
-	conflict := filepath.Join(originalsDir, conflictID)
-	if err := os.WriteFile(conflict, []byte("different bytes"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := New(root); err == nil {
-		t.Fatal("expected conflicting originals to stop migration")
-	}
-	if data, err := os.ReadFile(conflict); err != nil || string(data) != "different bytes" {
-		t.Fatalf("conflict source lost: %q %v", data, err)
-	}
-	if data, err := os.ReadFile(store.OriginalPath(conflictID)); err != nil || string(data) != "new-orig" {
-		t.Fatalf("conflict target lost: %q %v", data, err)
 	}
 }

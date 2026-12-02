@@ -140,7 +140,7 @@ func TestBeginClassifierRebuildAndFitNextClassifierNoDeadlock(t *testing.T) {
 		defer wg.Done()
 		base := time.Now().UnixNano()
 		for i := range 10 {
-			if err := BeginClassifierRebuild(ctx, pool, base+int64(i)+1, "", 0); err != nil {
+			if err := BeginClassifierRebuild(ctx, pool, base+int64(i)+1); err != nil {
 				errCh <- fmt.Errorf("rebuild %d: %w", i, err)
 				return
 			}
@@ -159,67 +159,6 @@ func TestBeginClassifierRebuildAndFitNextClassifierNoDeadlock(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
-	}
-}
-
-func TestAdoptLegacyProfileIsolatesWidthAndPreservesRepairEligibility(t *testing.T) {
-	pool := tagTestPool(t)
-	ctx := context.Background()
-
-	vecOf := func(dims int, x float32) pgvector.Vector {
-		v := make([]float32, dims)
-		v[0] = x
-		return pgvector.NewVector(v)
-	}
-
-	profile := fmt.Sprintf("adopt-4d-%d", time.Now().UnixNano())
-	tag := fmt.Sprintf("adopt-tag-%d", time.Now().UnixNano())
-	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM tag WHERE name=$1`, tag) })
-
-	legacy768 := tagTestMedia(t, pool, "legacy-768", nil)
-	legacy4 := tagTestMedia(t, pool, "legacy-4", nil)
-	active4 := tagTestMedia(t, pool, "active-4", nil)
-	for _, id := range []string{legacy768, legacy4, active4} {
-		if err := SetMediaTags(ctx, pool, id, []string{tag}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := CompleteEmbedding(ctx, pool, legacy768, "generation", DefaultEmbeddingSpace, vecOf(768, 1), ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := CompleteEmbedding(ctx, pool, legacy4, "generation", DefaultEmbeddingSpace, vecOf(4, 1), ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := CompleteEmbedding(ctx, pool, active4, "generation", DefaultEmbeddingSpace, vecOf(4, 1), profile); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := BeginClassifierRebuild(ctx, pool, time.Now().UnixNano(), profile, 4); err != nil {
-		t.Fatalf("legacy adoption failed: %v", err)
-	}
-
-	var goodProfile, badProfile, badStatus string
-	var badHasValue bool
-	if err := pool.QueryRow(ctx, `SELECT profile FROM media_embedding WHERE media_id=$1 AND space_id=$2`, legacy4, DefaultEmbeddingSpace).Scan(&goodProfile); err != nil {
-		t.Fatal(err)
-	}
-	if err := pool.QueryRow(ctx, `SELECT profile, status, value IS NOT NULL FROM media_embedding WHERE media_id=$1 AND space_id=$2`, legacy768, DefaultEmbeddingSpace).Scan(&badProfile, &badStatus, &badHasValue); err != nil {
-		t.Fatal(err)
-	}
-	if goodProfile != profile {
-		t.Fatalf("expected compatible legacy row to adopt %q, got %q", profile, goodProfile)
-	}
-	if badProfile != "" || badStatus != "failed" || badHasValue {
-		t.Fatalf("expected incompatible legacy row to remain unprofiled and queued for repair, got profile=%q status=%q hasValue=%v", badProfile, badStatus, badHasValue)
-	}
-
-	var posCount int64
-	if err := pool.QueryRow(ctx, `SELECT positive_count FROM tag_statistics s JOIN tag t ON t.id=s.tag_id WHERE t.name=$1 AND s.profile=$2`, tag, profile).Scan(&posCount); err != nil || posCount != 2 {
-		t.Fatalf("expected 2 compatible positives in tag_statistics, got %d (err=%v)", posCount, err)
-	}
-
-	if err := BeginClassifierRebuild(ctx, pool, time.Now().UnixNano(), profile, 8); err == nil {
-		t.Fatal("expected conflicting legacy profile width to be rejected")
 	}
 }
 

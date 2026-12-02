@@ -26,7 +26,7 @@ type Config struct {
 	OnnxIntraThreads       int
 	VipsConcurrency        int
 	FFmpegThreads          int
-	DevMode                bool // enable development features like auto migration
+	DevMode                bool // disable immutable HTTP caching for development
 	MaxUploadBytes         int64
 	VectorSearchCache      bool
 	MetadataImport         MetadataImportLimits

@@ -143,8 +143,6 @@ export async function sendTagFeedbackBatch(
 export interface TagStatisticsStatus {
 	state: string;
 	rebuilt_at: string | null;
-	legacy_embeddings: number;
-	active_profile: string;
 	tags: number;
 }
 
@@ -152,9 +150,8 @@ export function fetchTagStatisticsStatus(signal?: AbortSignal): Promise<TagStati
 	return requestJson('/settings/tag-statistics', { signal });
 }
 
-export function rebuildTagStatistics(legacyProfile = '', signal?: AbortSignal): Promise<void> {
-	const query = legacyProfile ? `?legacy_profile=${encodeURIComponent(legacyProfile)}` : '';
-	return requestVoid(`/settings/tag-statistics/rebuild${query}`, {
+export function rebuildTagStatistics(signal?: AbortSignal): Promise<void> {
+	return requestVoid('/settings/tag-statistics/rebuild', {
 		method: 'POST',
 		signal,
 		errorMessage: (status) => `Could not start rebuild (HTTP ${status})`
@@ -205,10 +202,10 @@ export function fetchMediaRepair(id: number, signal: AbortSignal): Promise<Repai
 	return requestJson(`/admin/regenerate/${id}`, { signal });
 }
 
-export const metadataExportURL = `${apiBase}/admin/export-tags`;
+export const metadataExportURL = `${apiBase}/admin/metadata`;
 
 export async function importMediaTags(file: File): Promise<number> {
-	const res = await fetch(`${apiBase}/admin/import-tags`, {
+	const res = await fetch(`${apiBase}/admin/metadata`, {
 		method: 'POST',
 		headers: {
 			'Content-Type': 'application/x-ndjson',

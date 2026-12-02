@@ -32,12 +32,7 @@ func NewClient(ctx context.Context, pool *pgxpool.Pool, workers *river.Workers, 
 	}
 	if _, err := pool.Exec(ctx, `CREATE INDEX IF NOT EXISTS river_job_active_media_key_idx
 		ON river_job (kind, (args->>'key'))
-		WHERE state IN ('available', 'pending', 'running', 'retryable', 'scheduled');
-		-- The tag runner now reads the fit revisions directly. Retire only the
-		-- old periodic trigger jobs, leaving the durable work and job history intact.
-		UPDATE river_job SET state = 'cancelled', finalized_at = now()
-		WHERE kind = 'fit_tag_classifiers'
-		  AND state IN ('available', 'pending', 'running', 'retryable', 'scheduled')`); err != nil {
+		WHERE state IN ('available', 'pending', 'running', 'retryable', 'scheduled')`); err != nil {
 		return nil, err
 	}
 	return river.NewClient(riverpgxv5.New(pool), (&river.Config{
@@ -95,10 +90,7 @@ func (RepairMediaArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: "maintenance", MaxAttempts: 3, UniqueOpts: river.UniqueOpts{ByState: activeUniqueStates}}
 }
 
-type RebuildTagStatisticsArgs struct {
-	LegacyProfile    string `json:"legacy_profile,omitempty"`
-	LegacyDimensions int    `json:"legacy_dimensions,omitempty"`
-}
+type RebuildTagStatisticsArgs struct{}
 
 func (RebuildTagStatisticsArgs) Kind() string { return "rebuild_tag_statistics" }
 func (RebuildTagStatisticsArgs) InsertOpts() river.InsertOpts {

@@ -14,9 +14,8 @@ import (
 
 type RebuildWorker struct {
 	river.WorkerDefaults[queue.RebuildTagStatisticsArgs]
-	DB            *pgxpool.Pool
-	Runner        *Runner
-	ActiveProfile func() (id string, dimensions int)
+	DB     *pgxpool.Pool
+	Runner *Runner
 }
 
 func fitBatch(ctx context.Context, pool *pgxpool.Pool, rebuild bool) (int, error) {
@@ -38,13 +37,7 @@ func (*RebuildWorker) Timeout(*river.Job[queue.RebuildTagStatisticsArgs]) time.D
 }
 
 func (w *RebuildWorker) Work(ctx context.Context, job *river.Job[queue.RebuildTagStatisticsArgs]) error {
-	dims := job.Args.LegacyDimensions
-	if dims <= 0 && job.Args.LegacyProfile != "" && w.ActiveProfile != nil {
-		if id, activeDims := w.ActiveProfile(); id == job.Args.LegacyProfile {
-			dims = activeDims
-		}
-	}
-	if err := db.BeginClassifierRebuild(ctx, w.DB, job.ID, job.Args.LegacyProfile, dims); err != nil {
+	if err := db.BeginClassifierRebuild(ctx, w.DB, job.ID); err != nil {
 		return err
 	}
 	for {

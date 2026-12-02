@@ -89,7 +89,7 @@ func TestExportImportCycle(t *testing.T) {
 	ec.SetUploadDate(img1Hash, "2021-01-02")
 	ec.SetUploadDate(img2Hash, "2022-02-03")
 
-	resp, err := client.Get(ts.URL + "/api/admin/export-tags")
+	resp, err := client.Get(ts.URL + "/api/admin/metadata")
 	if err != nil {
 		t.Fatalf("export request: %v", err)
 	}
@@ -97,6 +97,9 @@ func TestExportImportCycle(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("export response %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Disposition"); got != `attachment; filename="metadata.ndjson.gz"` {
+		t.Fatalf("export filename: %q", got)
 	}
 	items1 := common.ParseExport(t, first)
 	if len(items1) != 3 {
@@ -133,7 +136,7 @@ func TestExportImportCycle(t *testing.T) {
 	ec.WaitForMedia(img2Hash, 30*time.Second)
 	ec.WaitForMedia(img3Hash, 30*time.Second)
 
-	resp, err = client.Post(ts.URL+"/api/admin/import-tags", "application/gzip", bytes.NewReader(first))
+	resp, err = client.Post(ts.URL+"/api/admin/metadata", "application/gzip", bytes.NewReader(first))
 	if err != nil {
 		t.Fatalf("import request: %v", err)
 	}
@@ -142,7 +145,7 @@ func TestExportImportCycle(t *testing.T) {
 		t.Fatalf("import response %d", resp.StatusCode)
 	}
 
-	resp, err = client.Get(ts.URL + "/api/admin/export-tags")
+	resp, err = client.Get(ts.URL + "/api/admin/metadata")
 	if err != nil {
 		t.Fatalf("re-export request: %v", err)
 	}
