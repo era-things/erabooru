@@ -1,9 +1,9 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { PAGE_SIZE } from '$lib/constants';
-	import TagAssistInput from '$lib/components/TagAssistInput.svelte';
-	import { buildSearchUrl, createRandomSeed, parseSearchParams } from '$lib/utils/searchParams';
+	import { PAGE_SIZE } from '#lib/constants.ts';
+	import TagAssistInput from '#lib/components/TagAssistInput.svelte';
+	import { buildSearchUrl, createRandomSeed, parseSearchParams } from '#lib/utils/searchParams.ts';
 
 	let tagQuery: string = $state('');
 	let sortQuery: string = $state('');

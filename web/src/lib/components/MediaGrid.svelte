@@ -1,12 +1,12 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
 	import Masonry from './media_grid/Masonry.svelte';
-	import type { MediaPreviewItem, MediaGridState } from '$lib/types/media';
-	import { PAGE_SIZE } from '$lib/constants';
-	import { fetchMediaPreviews } from '$lib/api';
-	import type { MediaPreviewsResponse } from '$lib/api';
-	import { createCursorFeed } from '$lib/utils/cursorFeed.svelte';
-	import { toMediaPreview } from '$lib/utils/media_utils';
+	import type { MediaPreviewItem, MediaGridState } from '#lib/types/media.ts';
+	import { PAGE_SIZE } from '#lib/constants.ts';
+	import { fetchMediaPreviews } from '#lib/api.ts';
+	import type { MediaPreviewsResponse } from '#lib/api.ts';
+	import { createCursorFeed } from '#lib/utils/cursorFeed.svelte.ts';
+	import { toMediaPreview } from '#lib/utils/media_utils.ts';
 
 	let {
 		query = '',

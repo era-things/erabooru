@@ -1,7 +1,7 @@
 <script lang="ts">
-	import { fetchTagSuggestions } from '$lib/api';
-	import type { TagCount } from '$lib/types/media';
-	import { createRequest } from '$lib/utils/request.svelte';
+	import { fetchTagSuggestions } from '#lib/api.ts';
+	import type { TagCount } from '#lib/types/media.ts';
+	import { createRequest } from '#lib/utils/request.svelte.ts';
 
 	let {
 		value = $bindable(''),

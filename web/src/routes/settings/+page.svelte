@@ -1,6 +1,6 @@
 <script lang="ts">
-	import TabNav from '$lib/components/TabNav.svelte';
-	import TagStatisticsSettings from '$lib/components/TagStatisticsSettings.svelte';
+	import TabNav from '#lib/components/TabNav.svelte';
+	import TagStatisticsSettings from '#lib/components/TagStatisticsSettings.svelte';
 	import {
 		startMediaRepair,
 		fetchMediaRepair,
@@ -11,12 +11,12 @@
 		selectHiddenTagFilter,
 		deleteHiddenTagFilter,
 		ApiError
-	} from '$lib/api';
-	import type { HiddenTagFilter, RepairScan } from '$lib/api';
-	import { createPoller } from '$lib/utils/polling.svelte';
+	} from '#lib/api.ts';
+	import type { HiddenTagFilter, RepairScan } from '#lib/api.ts';
+	import { createPoller } from '#lib/utils/polling.svelte.ts';
 	import { onDestroy, onMount } from 'svelte';
-	import TagAssistInput from '$lib/components/TagAssistInput.svelte';
-	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
+	import TagAssistInput from '#lib/components/TagAssistInput.svelte';
+	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
 
 	const repairJobStorageKey = 'erabooru:repair_job_id';
 

@@ -1,5 +1,5 @@
-import formats from '$lib/media-formats.json';
-import type { MediaItem, MediaPreviewItem } from '$lib/types/media';
+import formats from '#lib/media-formats.json';
+import type { MediaItem, MediaPreviewItem } from '#lib/types/media.ts';
 
 const videoExtensions = new Set(
 	formats.filter((format) => format.kind === 'video').flatMap((format) => format.extensions)

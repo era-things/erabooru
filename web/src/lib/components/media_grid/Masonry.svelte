@@ -1,7 +1,7 @@
 <script lang="ts">
 	import MediaCard from '../media/MediaCard.svelte';
-	import { distributeByHeight } from '$lib/masonryDistribution';
-	import type { MediaPreviewItem } from '$lib/types/media';
+	import { distributeByHeight } from '#lib/masonryDistribution.ts';
+	import type { MediaPreviewItem } from '#lib/types/media.ts';
 	import { innerWidth } from 'svelte/reactivity/window';
 
 	let { items }: { items: MediaPreviewItem[] } = $props();

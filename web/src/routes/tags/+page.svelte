@@ -3,14 +3,14 @@
 	import { SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import TabNav from '$lib/components/TabNav.svelte';
-	import { fetchTags, fetchTagReview, MEDIA_BATCH_SIZE, sendTagFeedbackBatch } from '$lib/api';
-	import type { TagFeedbackAction } from '$lib/api';
-	import type { TagCount, MediaItem } from '$lib/types/media';
-	import type { TagReviewResponse } from '$lib/api';
-	import { createCursorFeed } from '$lib/utils/cursorFeed.svelte';
-	import { mediaBorderClass } from '$lib/utils/media_utils';
-	import { createScrollSnapshot } from '$lib/utils/scrollSnapshot';
+	import TabNav from '#lib/components/TabNav.svelte';
+	import { fetchTags, fetchTagReview, MEDIA_BATCH_SIZE, sendTagFeedbackBatch } from '#lib/api.ts';
+	import type { TagFeedbackAction } from '#lib/api.ts';
+	import type { TagCount, MediaItem } from '#lib/types/media.ts';
+	import type { TagReviewResponse } from '#lib/api.ts';
+	import { createCursorFeed } from '#lib/utils/cursorFeed.svelte.ts';
+	import { mediaBorderClass } from '#lib/utils/media_utils.ts';
+	import { createScrollSnapshot } from '#lib/utils/scrollSnapshot.ts';
 
 	const disabledTags = new Set(['tagme']);
 
@@ -79,9 +79,9 @@
 	function selectTag(tag: string) {
 		if (saving || disabledTags.has(tag)) return;
 		if (tag === active) return load(tag);
-		const url = new URL(page.url);
+		const url = new URL(page.url.href);
 		url.searchParams.set('tag', tag);
-		return goto(url, { noScroll: true, keepFocus: true });
+		return goto(url, { reset: false });
 	}
 
 	function load(tag: string, more = false) {

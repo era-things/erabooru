@@ -1,12 +1,12 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
-	import Masonry from '$lib/components/media_grid/Masonry.svelte';
-	import { fetchMediaIngestion, MEDIA_BATCH_SIZE, uploadMedia } from '$lib/api';
-	import type { MediaPreviewItem, ProcessingStatus } from '$lib/types/media';
-	import { isProcessing } from '$lib/utils/mediaLifecycle';
-	import { toMediaPreview } from '$lib/utils/media_utils';
-	import { createPoller } from '$lib/utils/polling.svelte';
-	import formats from '$lib/media-formats.json';
+	import Masonry from '#lib/components/media_grid/Masonry.svelte';
+	import { fetchMediaIngestion, MEDIA_BATCH_SIZE, uploadMedia } from '#lib/api.ts';
+	import type { MediaPreviewItem, ProcessingStatus } from '#lib/types/media.ts';
+	import { isProcessing } from '#lib/utils/mediaLifecycle.ts';
+	import { toMediaPreview } from '#lib/utils/media_utils.ts';
+	import { createPoller } from '#lib/utils/polling.svelte.ts';
+	import formats from '#lib/media-formats.json';
 
 	const supportedTypes = formats.flatMap((format) => format.types);
 	const supportedExtensions = new Set(formats.flatMap((format) => format.extensions));

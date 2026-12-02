@@ -4,7 +4,7 @@ ARG LIBVIPS_VERSION=8.18.8
 ARG GO_VERSION=1.26.11
 
 # ---------- UI assets ----------
-FROM node:20-bookworm AS ui-build
+FROM node:26-bookworm AS ui-build
 WORKDIR /src/web
 COPY web/package*.json ./
 RUN npm ci

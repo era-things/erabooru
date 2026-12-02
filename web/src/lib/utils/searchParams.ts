@@ -8,7 +8,7 @@ export interface SearchParamsOptions {
 	seed?: string | null;
 }
 
-export function parseSearchParams(params: URLSearchParams) {
+export function parseSearchParams(params: Pick<URLSearchParams, 'get'>) {
 	const query = (params.get('q') ?? '').trim();
 	const random = params.get('sort') === 'random';
 	const vectorQuery = random ? ':random' : (params.get('vector_q') ?? '').trim();

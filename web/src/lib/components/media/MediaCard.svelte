@@ -1,6 +1,6 @@
 <script lang="ts">
-	import type { MediaPreviewItem } from '$lib/types/media';
-	import { mediaBorderClass } from '$lib/utils/media_utils';
+	import type { MediaPreviewItem } from '#lib/types/media.ts';
+	import { mediaBorderClass } from '#lib/utils/media_utils.ts';
 	let { item }: { item: MediaPreviewItem } = $props();
 
 	const needsCrop = $derived(item.cropped);

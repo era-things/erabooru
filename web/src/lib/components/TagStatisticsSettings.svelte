@@ -1,8 +1,8 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
-	import { fetchTagStatisticsStatus, rebuildTagStatistics } from '$lib/api';
-	import type { TagStatisticsStatus } from '$lib/api';
-	import { createPoller } from '$lib/utils/polling.svelte';
+	import { fetchTagStatisticsStatus, rebuildTagStatistics } from '#lib/api.ts';
+	import type { TagStatisticsStatus } from '#lib/api.ts';
+	import { createPoller } from '#lib/utils/polling.svelte.ts';
 
 	const activeStates = new Set(['available', 'pending', 'running', 'retryable', 'scheduled']);
 

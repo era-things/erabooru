@@ -1,18 +1,18 @@
 <script lang="ts">
 	import { onDestroy, untrack } from 'svelte';
-	import { shouldPollMedia } from '$lib/utils/mediaLifecycle';
-	import { createPoller } from '$lib/utils/polling.svelte';
+	import { shouldPollMedia } from '#lib/utils/mediaLifecycle.ts';
+	import { createPoller } from '#lib/utils/polling.svelte.ts';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import TabNav from '$lib/components/TabNav.svelte';
-	import MediaGrid from '$lib/components/MediaGrid.svelte';
-	import { fetchMediaDetail, deleteMedia, updateMediaTags, ApiError } from '$lib/api';
-	import type { MediaDetail } from '$lib/types/media';
-	import { isFormatVideo } from '$lib/utils/media_utils';
-	import TagAssistInput from '$lib/components/TagAssistInput.svelte';
-	import TagRecommendations from '$lib/components/TagRecommendations.svelte';
-	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
-	import { sendTagFeedback, type TagFeedbackAction } from '$lib/api';
+	import TabNav from '#lib/components/TabNav.svelte';
+	import MediaGrid from '#lib/components/MediaGrid.svelte';
+	import { fetchMediaDetail, deleteMedia, updateMediaTags, ApiError } from '#lib/api.ts';
+	import type { MediaDetail } from '#lib/types/media.ts';
+	import { isFormatVideo } from '#lib/utils/media_utils.ts';
+	import TagAssistInput from '#lib/components/TagAssistInput.svelte';
+	import TagRecommendations from '#lib/components/TagRecommendations.svelte';
+	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import { sendTagFeedback, type TagFeedbackAction } from '#lib/api.ts';
 
 	let media = $state<MediaDetail | null>(null);
 	const sortedTags = $derived(
