@@ -64,7 +64,7 @@ func RefreshClassifierPool(ctx context.Context, pool *pgxpool.Pool) error {
 	return tx.Commit(ctx)
 }
 
-func BeginClassifierRebuild(ctx context.Context, pool *pgxpool.Pool, id int64, legacyProfile string) error {
+func BeginClassifierRebuild(ctx context.Context, pool *pgxpool.Pool, id int64, legacyProfile string, legacyDims int) error {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -79,12 +79,7 @@ func BeginClassifierRebuild(ctx context.Context, pool *pgxpool.Pool, id int64, l
 		return err
 	}
 	if legacyProfile != "" {
-		// Serialize profile changes with tag edits so each dirty marker points
-		// to the profile the edit actually changed.
-		if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, legacyProfileLock); err != nil {
-			return err
-		}
-		if _, err = tx.Exec(ctx, `UPDATE media_embedding SET profile=$1 WHERE profile='' AND space_id='vision' AND status='ready' AND value IS NOT NULL`, legacyProfile); err != nil {
+		if err = adoptLegacyProfileTx(ctx, tx, legacyProfile, legacyDims); err != nil {
 			return err
 		}
 	}
@@ -100,7 +95,76 @@ func BeginClassifierRebuild(ctx context.Context, pool *pgxpool.Pool, id int64, l
 	if _, err = tx.Exec(ctx, `UPDATE tag_statistics_state SET classifier_rebuild_id=$1,pool_refreshed_at=now()`, id); err != nil {
 		return err
 	}
+	// Publish the scorer revision after all statistics and classifier locks are acquired.
+	if err = bumpTagScorerRevisionTx(ctx, tx); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
+}
+
+func adoptLegacyProfileTx(ctx context.Context, tx pgx.Tx, legacyProfile string, legacyDims int) error {
+	// Serialize profile changes with tag edits so each dirty marker points
+	// to the profile the edit actually changed.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, legacyProfileLock); err != nil {
+		return err
+	}
+	expectedDims, err := resolveProfileDimensionsTx(ctx, tx, legacyProfile, legacyDims)
+	if err != nil {
+		return err
+	}
+	if expectedDims <= 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `UPDATE media_embedding
+SET value=NULL, status='failed',
+ error='Legacy embedding dimension does not match the active model. Use Repair media processing in Settings to regenerate it.'
+WHERE profile='' AND space_id='vision' AND status='ready' AND value IS NOT NULL AND vector_dims(value)<>$1`, expectedDims); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE media_embedding SET profile=$1
+WHERE profile='' AND space_id='vision' AND status='ready' AND value IS NOT NULL AND vector_dims(value)=$2`, legacyProfile, expectedDims)
+	return err
+}
+
+func resolveProfileDimensionsTx(ctx context.Context, tx pgx.Tx, profile string, requestedDims int) (int, error) {
+	var existingDims int
+	err := tx.QueryRow(ctx, `SELECT dimensions FROM embedding_profile WHERE space_id=$1 AND profile=$2`, DefaultEmbeddingSpace, profile).Scan(&existingDims)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return 0, err
+	}
+	if err == nil {
+		if requestedDims > 0 && requestedDims != existingDims {
+			return 0, fmt.Errorf("profile %q requires %d dimensions, got %d", profile, existingDims, requestedDims)
+		}
+		return existingDims, nil
+	}
+	if requestedDims > 0 {
+		if _, err := tx.Exec(ctx, `INSERT INTO embedding_profile (space_id, profile, dimensions)
+VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, DefaultEmbeddingSpace, profile, requestedDims); err != nil {
+			return 0, err
+		}
+		return resolveProfileDimensionsTx(ctx, tx, profile, 0)
+	}
+	rows, err := tx.Query(ctx, `SELECT DISTINCT vector_dims(value) FROM media_embedding
+WHERE space_id=$1 AND profile='' AND status='ready' AND value IS NOT NULL LIMIT 2`, DefaultEmbeddingSpace)
+	if err != nil {
+		return 0, err
+	}
+	dims, err := pgx.CollectRows(rows, pgx.RowTo[int])
+	if err != nil {
+		return 0, err
+	}
+	if len(dims) == 0 {
+		return 0, nil
+	}
+	if len(dims) > 1 {
+		return 0, errors.New("legacy embeddings have multiple dimensions; specify the active profile width")
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO embedding_profile (space_id, profile, dimensions)
+VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, DefaultEmbeddingSpace, profile, dims[0]); err != nil {
+		return 0, err
+	}
+	return resolveProfileDimensionsTx(ctx, tx, profile, 0)
 }
 
 func FinishClassifierRebuild(ctx context.Context, pool *pgxpool.Pool, id int64) (bool, error) {
@@ -255,7 +319,7 @@ func FitNextClassifier(ctx context.Context, pool *pgxpool.Pool, rebuild bool) (b
    WHERE tag_id=$1 AND space_id='vision' AND profile=$2 AND revision=$3`, s.tagID, s.profile, s.revision, fitErr.Error())
 			return false, errors.Join(fitErr, err)
 		}
-		w := make([]float32, tagmodel.Dimensions)
+		w := make([]float32, s.data.Dimensions())
 		for j := range w {
 			w[j] = float32(params[j])
 		}
@@ -263,9 +327,25 @@ func FitNextClassifier(ctx context.Context, pool *pgxpool.Pool, rebuild bool) (b
 		weights = &v
 		bias = params[len(w)]
 	}
-	_, err = conn.Exec(ctx, `UPDATE tag_classifier SET processed=revision,weights=$4,bias=$5,model_version=$6,
+	pubTx, err := conn.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer pubTx.Rollback(ctx)
+	res, err := pubTx.Exec(ctx, `UPDATE tag_classifier SET processed=revision,weights=$4,bias=$5,model_version=$6,
  trained_at=now(),positives=$7,rejections=$8,weak=$9,pool_refreshed_at=$10,last_error=NULL
  WHERE tag_id=$1 AND space_id='vision' AND profile=$2 AND revision=$3`, s.tagID, s.profile, s.revision,
 		weights, bias, tagmodel.Version, s.data.Counts[0], s.data.Counts[1], s.data.Counts[2], s.poolRefreshed)
-	return err == nil, err
+	if err != nil {
+		return false, err
+	}
+	if res.RowsAffected() > 0 {
+		if err := bumpTagScorerRevisionTx(ctx, pubTx); err != nil {
+			return false, err
+		}
+	}
+	if err := pubTx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }

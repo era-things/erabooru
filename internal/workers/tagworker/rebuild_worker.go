@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"era/booru/internal/db"
+	embed "era/booru/internal/embeddings"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 
@@ -18,14 +19,18 @@ type RebuildWorker struct {
 	Runner *Runner
 }
 
-func fitBatch(ctx context.Context, pool *pgxpool.Pool, rebuild bool) error {
+func fitBatch(ctx context.Context, pool *pgxpool.Pool, rebuild bool) (int, error) {
+	fitted := 0
 	for range 16 {
 		worked, err := db.FitNextClassifier(ctx, pool, rebuild)
+		if worked {
+			fitted++
+		}
 		if err != nil || !worked {
-			return err
+			return fitted, err
 		}
 	}
-	return nil
+	return fitted, nil
 }
 
 func (*RebuildWorker) Timeout(*river.Job[queue.RebuildTagStatisticsArgs]) time.Duration {
@@ -33,10 +38,20 @@ func (*RebuildWorker) Timeout(*river.Job[queue.RebuildTagStatisticsArgs]) time.D
 }
 
 func (w *RebuildWorker) Work(ctx context.Context, job *river.Job[queue.RebuildTagStatisticsArgs]) error {
-	if err := db.BeginClassifierRebuild(ctx, w.DB, job.ID, job.Args.LegacyProfile); err != nil {
+	dims := job.Args.LegacyDimensions
+	if dims <= 0 && job.Args.LegacyProfile != "" {
+		if active := embed.ActiveProfile(); active.ID == job.Args.LegacyProfile {
+			dims = active.Dimensions
+		}
+	}
+	if err := db.BeginClassifierRebuild(ctx, w.DB, job.ID, job.Args.LegacyProfile, dims); err != nil {
 		return err
 	}
-	if err := fitBatch(ctx, w.DB, true); err != nil {
+	fitted, err := fitBatch(ctx, w.DB, true)
+	if fitted > 0 && w.Runner != nil {
+		w.Runner.WarmScorer(ctx)
+	}
+	if err != nil {
 		if errors.Is(err, db.ErrClassifierBusy) {
 			return river.JobSnooze(time.Second)
 		}
@@ -47,7 +62,10 @@ func (w *RebuildWorker) Work(ctx context.Context, job *river.Job[queue.RebuildTa
 		return err
 	}
 	if done {
-		w.Runner.NotifySync()
+		if w.Runner != nil {
+			w.Runner.WarmScorer(ctx)
+			w.Runner.NotifySync()
+		}
 		return nil
 	}
 	return river.JobSnooze(time.Second)

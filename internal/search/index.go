@@ -12,14 +12,14 @@ import (
 )
 
 func SearchMedia(ctx context.Context, pool *pgxpool.Pool, expr string, limit int, cursor string) ([]db.Media, string, error) {
+	position, err := decodeCursor[mediaCursor](cursor)
+	if err != nil {
+		return nil, "", err
+	}
 	where, args := WhereSQL(expr, 1)
 	conditions := []string{"m.status = 'ready'"}
 	if where != "" {
 		conditions = append(conditions, where)
-	}
-	position, err := decodeCursor[mediaCursor](cursor)
-	if err != nil {
-		return nil, "", err
 	}
 	if !position.UploadedAt.IsZero() {
 		args = append(args, position.UploadedAt, position.ID)

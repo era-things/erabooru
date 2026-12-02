@@ -86,7 +86,8 @@ func (RepairMediaArgs) InsertOpts() river.InsertOpts {
 }
 
 type RebuildTagStatisticsArgs struct {
-	LegacyProfile string `json:"legacy_profile,omitempty"`
+	LegacyProfile    string `json:"legacy_profile,omitempty"`
+	LegacyDimensions int    `json:"legacy_dimensions,omitempty"`
 }
 
 func (RebuildTagStatisticsArgs) Kind() string { return "rebuild_tag_statistics" }

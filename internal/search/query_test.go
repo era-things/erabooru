@@ -28,11 +28,20 @@ func TestParseClauses(t *testing.T) {
 func TestWhereSQLIgnoresInvalidFields(t *testing.T) {
 	t.Parallel()
 
-	where, args := WhereSQL("cat unknown=thing width=not-a-number", 1)
-	if len(args) != 1 || args[0] != "cat" {
-		t.Fatalf("expected only the tag argument, got %v", args)
+	where, args := WhereSQL("cat -dog unknown=thing width=not-a-number", 1)
+	if len(args) != 2 || args[0] != "cat" || args[1] != "dog" {
+		t.Fatalf("expected only tag arguments, got %v", args)
 	}
-	if where == "" {
-		t.Fatal("expected tag SQL")
+	if where != `EXISTS (SELECT 1 FROM media_tag mt WHERE mt.media_id = m.id AND mt.tag_id = (SELECT id FROM tag WHERE name = $1)) AND NOT (EXISTS (SELECT 1 FROM media_tag mt WHERE mt.media_id = m.id AND mt.tag_id = (SELECT id FROM tag WHERE name = $2)))` {
+		t.Fatalf("unexpected where SQL: %s", where)
+	}
+}
+
+func TestWhereSQLContradictionCompilesToFalse(t *testing.T) {
+	t.Parallel()
+
+	where, args := WhereSQL("cat width>=100 -cat", 1)
+	if where != "FALSE" || len(args) != 0 {
+		t.Fatalf("expected FALSE with no args, got where=%q args=%v", where, args)
 	}
 }

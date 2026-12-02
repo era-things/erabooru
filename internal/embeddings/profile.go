@@ -37,8 +37,11 @@ func ActiveProfile() Profile {
 	return Profile{}
 }
 
-func loadProfile(dir string, size int) error {
-	p := Profile{Dimensions: 768, ImageSize: size, ImagePreprocessing: vipsImagePreprocessing, VideoAggregation: "uniform-samples-5-8-12-16-letterbox-black-mean-l2-v1"}
+func loadProfile(dir string, size, dimensions int) error {
+	if size <= 0 || dimensions <= 0 {
+		return fmt.Errorf("invalid embedding profile dimensions: size=%d dimensions=%d", size, dimensions)
+	}
+	p := Profile{Dimensions: dimensions, ImageSize: size, ImagePreprocessing: vipsImagePreprocessing, VideoAggregation: "uniform-samples-5-8-12-16-letterbox-black-mean-l2-v1"}
 	for _, file := range []struct {
 		name        string
 		destination *string
@@ -63,6 +66,19 @@ func loadProfile(dir string, size int) error {
 	p = p.ForImageSize(size)
 	activeProfile.Store(&p)
 	return nil
+}
+
+// CompatibleIDs returns every embedding profile identifier produced by this
+// model's weights and output space, spanning image preview generators.
+func (p Profile) CompatibleIDs() []string {
+	if p.ID == "" {
+		return nil
+	}
+	alt := p.ForImagePreview(false).ID
+	if alt == "" || alt == p.ID {
+		return []string{p.ID}
+	}
+	return []string{p.ID, alt}
 }
 
 // ForImagePreview preserves provenance when an image uses an FFmpeg preview.

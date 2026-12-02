@@ -1,8 +1,6 @@
 package search
 
 import (
-	"context"
-
 	"era/booru/internal/db"
 	"github.com/jackc/pgx/v5"
 )
@@ -16,41 +14,6 @@ func collectMediaPage[C any](rows pgx.Rows, limit int, scan func(pgx.Row, *db.Me
 		return items, "", err
 	}
 	return items, encodeCursor(cursors[limit-1]), nil
-}
-
-// queryVectorShortlist uses HNSW for a single set of results. An approximate
-// result cannot supply a cursor for a complete traversal of the exact ordering.
-func queryVectorShortlist(
-	ctx context.Context,
-	tx pgx.Tx,
-	limit int,
-	knnSQL string,
-	exactSQL string,
-	args []any,
-	scan func(pgx.Row, *db.Media) (vectorCursor, error),
-) ([]db.Media, error) {
-	if err := db.ConfigureVectorScan(ctx, tx, max(100, limit*3)); err != nil {
-		return nil, err
-	}
-	rows, err := tx.Query(ctx, knnSQL, args...)
-	if err != nil {
-		return nil, err
-	}
-	items, cursors, hasMore, err := collectMediaRows(rows, limit, scan)
-	if err != nil {
-		return nil, err
-	}
-	if hasMore && cursors[limit-1].Distance != cursors[limit].Distance {
-		return items, nil
-	}
-	// A selective filter can exhaust the HNSW scan budget. Exact ordering
-	// also handles ties at the cutoff without relying on HNSW's tie order.
-	rows, err = tx.Query(ctx, exactSQL, args...)
-	if err != nil {
-		return nil, err
-	}
-	items, _, err = collectMediaPage(rows, limit, scan)
-	return items, err
 }
 
 func collectMediaRows[C any](rows pgx.Rows, limit int, scan func(pgx.Row, *db.Media) (C, error)) ([]db.Media, []C, bool, error) {

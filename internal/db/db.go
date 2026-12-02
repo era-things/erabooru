@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"era/booru/internal/config"
@@ -60,101 +58,8 @@ type Embedding struct {
 
 const (
 	DefaultEmbeddingSpace = "vision"
-	EmbeddingDimensions   = 768
-	currentSchemaVersion  = 10
+	currentSchemaVersion  = 12
 )
-
-var iterativeScanCache sync.Map // map[string]bool keyed by host:port/database
-
-type connConfigurer interface {
-	Config() *pgx.ConnConfig
-}
-
-type poolConfigurer interface {
-	Config() *pgxpool.Config
-}
-
-func dbCacheKey(q any) string {
-	switch v := q.(type) {
-	case pgx.Tx:
-		cfg := v.Conn().Config()
-		return fmt.Sprintf("%s:%d/%s", cfg.Host, cfg.Port, cfg.Database)
-	case connConfigurer:
-		cfg := v.Config()
-		return fmt.Sprintf("%s:%d/%s", cfg.Host, cfg.Port, cfg.Database)
-	case poolConfigurer:
-		cfg := v.Config().ConnConfig
-		return fmt.Sprintf("%s:%d/%s", cfg.Host, cfg.Port, cfg.Database)
-	default:
-		return ""
-	}
-}
-
-// parsePgvectorIterativeScan parses a pgvector extversion string and reports
-// whether it is >= 0.8 (where hnsw.iterative_scan was introduced).
-func parsePgvectorIterativeScan(extversion string) (bool, error) {
-	parts := strings.Split(strings.TrimSpace(extversion), ".")
-	if len(parts) < 2 {
-		return false, fmt.Errorf("unexpected pgvector version %q", extversion)
-	}
-	major, err := strconv.Atoi(parts[0])
-	if err != nil {
-		return false, fmt.Errorf("invalid pgvector major version %q: %w", extversion, err)
-	}
-	minorPart := parts[1]
-	for i, r := range minorPart {
-		if r < '0' || r > '9' {
-			minorPart = minorPart[:i]
-			break
-		}
-	}
-	minor, err := strconv.Atoi(minorPart)
-	if err != nil {
-		return false, fmt.Errorf("invalid pgvector minor version %q: %w", extversion, err)
-	}
-	return major > 0 || minor >= 8, nil
-}
-
-// ConfigureVectorScan sets transaction-local HNSW search parameters for the
-// current read transaction, enabling iterative scans when pgvector >= 0.8 is installed.
-func ConfigureVectorScan(ctx context.Context, tx pgx.Tx, efSearch int) error {
-	iterativeScanOK, err := SupportsIterativeScan(ctx, tx)
-	if err != nil {
-		return err
-	}
-	efSearch = max(40, efSearch)
-	if iterativeScanOK {
-		_, err := tx.Exec(ctx, `SELECT set_config('hnsw.ef_search', $1, true), set_config('hnsw.iterative_scan', 'strict_order', true)`, strconv.Itoa(efSearch))
-		return err
-	}
-	_, err = tx.Exec(ctx, `SELECT set_config('hnsw.ef_search', $1, true)`, strconv.Itoa(efSearch))
-	return err
-}
-
-// SupportsIterativeScan reports whether the connected database's installed
-// pgvector extension version supports hnsw.iterative_scan (>= 0.8).
-func SupportsIterativeScan(ctx context.Context, q interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}) (bool, error) {
-	key := dbCacheKey(q)
-	if key != "" {
-		if cached, ok := iterativeScanCache.Load(key); ok {
-			return cached.(bool), nil
-		}
-	}
-	var extversion string
-	if err := q.QueryRow(ctx, `SELECT extversion FROM pg_extension WHERE extname = 'vector'`).Scan(&extversion); err != nil {
-		return false, fmt.Errorf("query pgvector version: %w", err)
-	}
-	supported, err := parsePgvectorIterativeScan(extversion)
-	if err != nil {
-		return false, err
-	}
-	if key != "" {
-		iterativeScanCache.Store(key, supported)
-	}
-	return supported, nil
-}
 
 // WithReadTx runs fn inside a read-only transaction, reusing tx if q is already
 // a pgx.Tx or opening one from a *pgxpool.Pool.
@@ -220,10 +125,6 @@ func Open(ctx context.Context, cfg *config.Config) (*pgxpool.Pool, error) {
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
-		return nil, err
-	}
-	if _, err := SupportsIterativeScan(ctx, pool); err != nil {
-		pool.Close()
 		return nil, err
 	}
 	return pool, nil
@@ -439,20 +340,21 @@ FROM media WHERE id=$1 AND status='ready'`, id).Scan(&item.Format, &item.Duratio
 	return item, err
 }
 
-func GetMediaVector(ctx context.Context, pool *pgxpool.Pool, mediaID, space string) ([]float32, string, error) {
+func GetMediaVector(ctx context.Context, pool *pgxpool.Pool, mediaID, space string) ([]float32, string, string, error) {
 	if space == "" {
 		space = DefaultEmbeddingSpace
 	}
 	var vector pgvector.HalfVector
-	err := pool.QueryRow(ctx, `SELECT value FROM media_embedding
-WHERE media_id = $1 AND space_id = $2 AND status = 'ready' AND value IS NOT NULL`, mediaID, space).Scan(&vector)
+	var profile string
+	err := pool.QueryRow(ctx, `SELECT value, profile FROM media_embedding
+WHERE media_id = $1 AND space_id = $2 AND status = 'ready' AND value IS NOT NULL`, mediaID, space).Scan(&vector, &profile)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, space, nil
+		return nil, space, "", nil
 	}
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
-	return vector.Slice(), space, nil
+	return vector.Slice(), space, profile, nil
 }
 
 func SetMediaTags(ctx context.Context, pool *pgxpool.Pool, mediaID string, names []string) error {

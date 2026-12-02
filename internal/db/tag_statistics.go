@@ -10,7 +10,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	pgvector "github.com/pgvector/pgvector-go"
 )
 
 // Serialize background statistics publication, rebuilds, and classifier scheduling.
@@ -43,6 +42,9 @@ func RebuildTagStatistics(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := rebuildTagStatisticsTx(ctx, tx); err != nil {
 		return err
 	}
+	if err := bumpTagScorerRevisionTx(ctx, tx); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -61,13 +63,13 @@ WITH examples AS (
  )
 )
 SELECT x.tag_id, e.space_id,
- sum(e.value::vector(768)) FILTER (WHERE x.positive) AS positive_sum,
+ sum(e.value::vector) FILTER (WHERE x.positive) AS positive_sum,
  count(*) FILTER (WHERE x.positive) AS positive_count,
- sum(e.value::vector(768)) FILTER (WHERE NOT x.positive) AS negative_sum,
+ sum(e.value::vector) FILTER (WHERE NOT x.positive) AS negative_sum,
  count(*) FILTER (WHERE NOT x.positive) AS negative_count, e.profile
 FROM examples x JOIN tag t ON t.id=x.tag_id
 JOIN media_embedding e ON e.media_id=x.media_id AND e.status='ready' AND e.value IS NOT NULL
-WHERE t.name <> 'tagme' AND l2_norm(e.value) > 0
+WHERE t.name <> 'tagme' AND e.profile <> '' AND l2_norm(e.value) > 0
 GROUP BY x.tag_id, e.space_id, e.profile;
 DELETE FROM tag_statistics;
 INSERT INTO tag_statistics SELECT * FROM rebuilt_tag_statistics;
@@ -99,7 +101,7 @@ func mediaTagExamplesTx(ctx context.Context, tx pgx.Tx, mediaIDs []string) (map[
 SELECT x.media_id, x.tag_id, e.space_id, e.profile, x.positive
 FROM examples x JOIN tag t ON t.id=x.tag_id
 JOIN media_embedding e ON e.media_id=x.media_id
-WHERE t.name<>'tagme' AND e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0`, mediaIDs)
+WHERE t.name<>'tagme' AND e.profile<>'' AND e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0`, mediaIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -121,6 +123,9 @@ const updateDirtyTagStatistics = `
 ON CONFLICT (tag_id, space_id, profile) DO UPDATE SET revision=dirty_tag_statistics.revision+1`
 
 func markDirtyEmbeddingTagsTx(ctx context.Context, tx pgx.Tx, mediaID, space, profile string) error {
+	if profile == "" {
+		return nil
+	}
 	_, err := tx.Exec(ctx, insertDirtyTagStatistics+`
 SELECT t.id, $2, $3 FROM (
  SELECT tag_id FROM media_tag WHERE media_id=$1
@@ -246,13 +251,13 @@ examples AS (
 ),
 computed AS (
  SELECT x.tag_id, x.space_id, x.profile,
-  sum(e.value::vector(768)) FILTER (WHERE x.positive) AS positive_sum,
+  sum(e.value::vector) FILTER (WHERE x.positive) AS positive_sum,
   count(*) FILTER (WHERE x.positive) AS positive_count,
-  sum(e.value::vector(768)) FILTER (WHERE NOT x.positive) AS negative_sum,
+  sum(e.value::vector) FILTER (WHERE NOT x.positive) AS negative_sum,
   count(*) FILTER (WHERE NOT x.positive) AS negative_count
  FROM examples x
  JOIN media_embedding e USING (media_id, space_id, profile)
- WHERE e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0
+ WHERE e.profile<>'' AND e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0
  GROUP BY x.tag_id, x.space_id, x.profile
 )
 SELECT d.tag_id, d.space_id, d.profile, d.revision,
@@ -264,6 +269,7 @@ FROM pending d LEFT JOIN computed c USING (tag_id, space_id, profile)`, limit)
 
 func publishDirtyTagBatch(ctx context.Context, tx pgx.Tx) (int, error) {
 	var synced int
+	var changed bool
 	err := tx.QueryRow(ctx, `WITH publishable AS MATERIALIZED (
  SELECT d.tag_id, d.space_id, d.profile
  FROM dirty_tag_statistics d JOIN pending_tag_statistics p USING (tag_id, space_id, profile, revision)
@@ -282,6 +288,7 @@ deleted AS (
  DELETE FROM tag_statistics s USING computed c
  WHERE (s.tag_id, s.space_id, s.profile)=(c.tag_id, c.space_id, c.profile)
  AND c.positive_count=0 AND c.negative_count=0
+ RETURNING s.tag_id
 ),
 upserted AS (
  INSERT INTO tag_statistics (tag_id, space_id, profile, positive_sum, positive_count, negative_sum, negative_count)
@@ -296,6 +303,7 @@ upserted AS (
   OR tag_statistics.negative_count IS DISTINCT FROM EXCLUDED.negative_count
   OR tag_statistics.positive_sum IS DISTINCT FROM EXCLUDED.positive_sum
   OR tag_statistics.negative_sum IS DISTINCT FROM EXCLUDED.negative_sum
+ RETURNING tag_id
 ),
 cleared_classifiers AS (
  UPDATE tag_classifier c
@@ -304,6 +312,7 @@ cleared_classifiers AS (
  WHERE (c.tag_id, c.space_id, c.profile)=(p.tag_id, p.space_id, p.profile)
   AND p.positive_count < $2
   AND (c.processed < c.revision OR c.weights IS NOT NULL OR c.model_version <> 0 OR c.last_error IS NOT NULL)
+ RETURNING c.tag_id
 ),
 queued_classifiers AS (
  INSERT INTO tag_classifier (tag_id, space_id, profile, due_at)
@@ -314,8 +323,18 @@ queued_classifiers AS (
   due_at=EXCLUDED.due_at,
   last_error=NULL
 )
-SELECT count(*) FROM consumed`, DefaultEmbeddingSpace, tagmodel.MinimumPositives).Scan(&synced)
-	return synced, err
+SELECT count(*),
+ (EXISTS (SELECT FROM deleted) OR EXISTS (SELECT FROM upserted) OR EXISTS (SELECT FROM cleared_classifiers))
+FROM consumed`, DefaultEmbeddingSpace, tagmodel.MinimumPositives).Scan(&synced, &changed)
+	if err != nil {
+		return synced, err
+	}
+	if changed {
+		if err := bumpTagScorerRevisionTx(ctx, tx); err != nil {
+			return synced, err
+		}
+	}
+	return synced, nil
 }
 
 // SetTagFeedback accepts one tag without overwriting concurrent edits to others.
@@ -377,7 +396,7 @@ func SetTagFeedbackBatch(ctx context.Context, pool *pgxpool.Pool, mediaIDs []str
  UNION SELECT media_id FROM rejected UNION SELECT media_id FROM cleared
 ), dirty AS (`+insertDirtyTagStatistics+`
  SELECT DISTINCT $2::bigint, e.space_id, e.profile FROM changed JOIN media_embedding e USING (media_id)
- WHERE e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0
+ WHERE e.profile<>'' AND e.status='ready' AND e.value IS NOT NULL AND l2_norm(e.value)>0
  ORDER BY e.space_id, e.profile`+updateDirtyTagStatistics+`
 )
 SELECT requested.id, t.id IS NOT NULL, a.media_id IS NOT NULL, u.media_id IS NOT NULL
@@ -415,84 +434,7 @@ type TagRecommendations struct {
 
 const minimumRecommendationExamples = tagmodel.MinimumPositives
 
+// RecommendTags scores candidate tags for mediaID without keeping a shared scorer cache.
 func RecommendTags(ctx context.Context, pool *pgxpool.Pool, mediaID string) (TagRecommendations, error) {
-	out := TagRecommendations{Recommended: []RecommendedTag{}, LowEvidence: []RecommendedTag{}, Negative: []string{}}
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return out, err
-	}
-	defer tx.Rollback(ctx)
-	exists, err := MediaExists(ctx, tx, mediaID)
-	if err != nil {
-		return out, err
-	}
-	if !exists {
-		return out, pgx.ErrNoRows
-	}
-	rows, err := tx.Query(ctx, `SELECT t.name FROM media_negative_tag n JOIN tag t ON t.id=n.tag_id WHERE n.media_id=$1 AND t.name<>'tagme' ORDER BY t.name`, mediaID)
-	if err != nil {
-		return out, err
-	}
-	negative, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return out, err
-	}
-	out.Negative = negative
-	var profile string
-	var targetVec pgvector.Vector
-	err = tx.QueryRow(ctx, `SELECT profile, l2_normalize(value::vector(768))
-FROM media_embedding WHERE media_id=$1 AND space_id=$2 AND status='ready' AND value IS NOT NULL AND l2_norm(value)>0`,
-		mediaID, DefaultEmbeddingSpace).Scan(&profile, &targetVec)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return out, err
-	}
-	out.EmbeddingReady = err == nil
-	if out.EmbeddingReady && profile != "" {
-		score := (tagmodel.ScoreSQL{
-			Value: "$3::vector(768)", ValueNorm: "1::float8",
-			Positive: "positive_sum", PositiveNorm: "vector_norm(positive_sum)",
-			Negative: "negative_sum", NegativeNorm: "vector_norm(negative_sum)", NegativeCount: "negative_count",
-			Classifier: "main", Weights: "weights", Bias: "bias",
-		}).Expression()
-		rows, err = tx.Query(ctx, `WITH candidates AS (
- SELECT t.name,s.positive_count,s.positive_sum,s.negative_count,s.negative_sum,
- c.weights,c.bias,(s.positive_count >= $4 AND c.weights IS NOT NULL AND c.model_version=$5) AS main
- FROM tag_statistics s
- JOIN tag t ON t.id=s.tag_id LEFT JOIN tag_classifier c USING(tag_id,space_id,profile)
- WHERE s.space_id=$2 AND s.profile=$7 AND s.positive_count>0 AND t.name<>'tagme'
- AND NOT EXISTS (SELECT FROM media_tag mt WHERE mt.media_id=$1 AND mt.tag_id=t.id)
- AND NOT EXISTS (SELECT FROM media_negative_tag n WHERE n.media_id=$1 AND n.tag_id=t.id)
- ), scored AS (
- SELECT name,positive_count,main,
- `+score+` AS score FROM candidates
- ), ranked AS (
- SELECT *,row_number() OVER(PARTITION BY main ORDER BY score DESC,name) AS pos
- FROM scored WHERE score IS NOT NULL AND (main OR score > 0)
- )
- SELECT name,score,positive_count,main,main AND score < $6::float8 FROM ranked
- WHERE (main AND (score >= $6 OR pos <= 6)) OR (NOT main AND pos <= 10)
- ORDER BY main DESC,score DESC,name`, mediaID, DefaultEmbeddingSpace, targetVec, minimumRecommendationExamples, tagmodel.Version, tagmodel.Margin, profile)
-		if err != nil {
-			return out, err
-		}
-		for rows.Next() {
-			var tag RecommendedTag
-			var main bool
-			if err := rows.Scan(&tag.Name, &tag.Score, &tag.Examples, &main, &tag.Muted); err != nil {
-				rows.Close()
-				return out, err
-			}
-			if main {
-				out.Recommended = append(out.Recommended, tag)
-			} else {
-				out.LowEvidence = append(out.LowEvidence, tag)
-			}
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return out, err
-		}
-	}
-	return out, tx.Commit(ctx)
+	return NewTagScorer(pool).RecommendTags(ctx, mediaID)
 }

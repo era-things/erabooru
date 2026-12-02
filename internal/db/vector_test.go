@@ -44,33 +44,6 @@ func TestNormalizeVectorAndStoredHalfVector(t *testing.T) {
 	}
 }
 
-func TestParsePgvectorIterativeScan(t *testing.T) {
-	t.Parallel()
-
-	for _, tc := range []struct {
-		version string
-		want    bool
-		wantErr bool
-	}{
-		{"0.7.0", false, false},
-		{"0.7.4", false, false},
-		{"0.8.0", true, false},
-		{"0.8.1-dev", true, false},
-		{"1.0.0", true, false},
-		{"", false, true},
-		{"0", false, true},
-		{"invalid", false, true},
-	} {
-		got, err := parsePgvectorIterativeScan(tc.version)
-		if (err != nil) != tc.wantErr {
-			t.Fatalf("version %q: err=%v, wantErr=%v", tc.version, err, tc.wantErr)
-		}
-		if !tc.wantErr && got != tc.want {
-			t.Fatalf("version %q: got=%v, want=%v", tc.version, got, tc.want)
-		}
-	}
-}
-
 func TestConcurrentNewTagAssignment(t *testing.T) {
 	pool := tagTestPool(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

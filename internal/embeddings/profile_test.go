@@ -15,12 +15,15 @@ func TestProfileIdentifiesWeightsAndPreprocessing(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := loadProfile(dir, 224); err != nil {
+	if err := loadProfile(dir, 224, 512); err != nil {
 		t.Fatal(err)
 	}
 	first := ActiveProfile()
-	if first.ID == "" || first.Dimensions != 768 || first.ImageSize != 224 {
+	if first.ID == "" || first.Dimensions != 512 || first.ImageSize != 224 {
 		t.Fatalf("invalid profile: %+v", first)
+	}
+	if ids := first.CompatibleIDs(); len(ids) != 2 || ids[0] != first.ID || ids[1] != first.ForImagePreview(false).ID {
+		t.Fatalf("unexpected compatible profile IDs: %+v", ids)
 	}
 	legacy := first
 	legacy.ID = ""
@@ -29,22 +32,28 @@ func TestProfileIdentifiesWeightsAndPreprocessing(t *testing.T) {
 	if first.ForImagePreview(false) != legacy || first.ForImagePreview(true) != first || legacy.ID == first.ID {
 		t.Fatal("the embedding profile must identify the preview generator")
 	}
-	if err := loadProfile(dir, 224); err != nil {
+	if err := loadProfile(dir, 224, 512); err != nil {
 		t.Fatal(err)
 	}
 	if ActiveProfile() != first {
 		t.Fatal("profile is not stable")
 	}
-	if err := loadProfile(dir, 256); err != nil {
+	if err := loadProfile(dir, 256, 512); err != nil {
 		t.Fatal(err)
 	}
 	if ActiveProfile().ID == first.ID {
 		t.Fatal("input dimensions not fingerprinted")
 	}
+	if err := loadProfile(dir, 224, 1152); err != nil {
+		t.Fatal(err)
+	}
+	if ActiveProfile().ID == first.ID {
+		t.Fatal("output dimensions not fingerprinted")
+	}
 	if err := os.WriteFile(filepath.Join(dir, "vision_model_fp16.onnx"), []byte("different model"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := loadProfile(dir, 224); err != nil {
+	if err := loadProfile(dir, 224, 512); err != nil {
 		t.Fatal(err)
 	}
 	if ActiveProfile().ID == first.ID {

@@ -71,16 +71,41 @@ CREATE TABLE IF NOT EXISTS media_embedding (
 	generation text NOT NULL,
 	status text NOT NULL CHECK (status IN ('queued', 'processing', 'retrying', 'ready', 'failed')),
 	error text,
-	value halfvec(768),
+	value halfvec,
 	profile text NOT NULL DEFAULT '',
 	PRIMARY KEY (media_id, space_id)
 );
-CREATE INDEX IF NOT EXISTS media_embedding_vision_hnsw_idx
-	ON media_embedding USING hnsw (value halfvec_ip_ops)
-	WHERE space_id = 'vision' AND status = 'ready';
 CREATE INDEX IF NOT EXISTS media_embedding_sample
 	ON media_embedding(space_id, profile, media_id)
 	WHERE status = 'ready' AND value IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS embedding_profile (
+	space_id text NOT NULL REFERENCES embedding_space(id),
+	profile text NOT NULL CHECK (profile <> ''),
+	dimensions integer NOT NULL CHECK (dimensions > 0),
+	PRIMARY KEY (space_id, profile)
+);
+
+CREATE OR REPLACE FUNCTION enforce_embedding_profile_dimensions() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE expected integer;
+BEGIN
+	IF NEW.profile = '' OR NEW.value IS NULL THEN
+		RETURN NEW;
+	END IF;
+	INSERT INTO embedding_profile (space_id, profile, dimensions)
+	VALUES (NEW.space_id, NEW.profile, vector_dims(NEW.value))
+	ON CONFLICT (space_id, profile) DO NOTHING;
+	SELECT dimensions INTO expected FROM embedding_profile
+	WHERE space_id = NEW.space_id AND profile = NEW.profile;
+	IF expected <> vector_dims(NEW.value) THEN
+		RAISE EXCEPTION 'embedding profile % requires % dimensions, got %', NEW.profile, expected, vector_dims(NEW.value)
+			USING ERRCODE = 'check_violation';
+	END IF;
+	RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER media_embedding_profile_dimensions
+	BEFORE INSERT OR UPDATE OF status, value, profile ON media_embedding
+	FOR EACH ROW EXECUTE FUNCTION enforce_embedding_profile_dimensions();
 
 CREATE TABLE IF NOT EXISTS hidden_tag_filter (
 	id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -114,6 +139,13 @@ CREATE TABLE IF NOT EXISTS tag_statistics_state (
 );
 INSERT INTO tag_statistics_state (singleton) VALUES (true) ON CONFLICT DO NOTHING;
 
+-- Monotonically incremented after tag statistics or trained classifier weights change.
+CREATE TABLE IF NOT EXISTS tag_scorer_state (
+	singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+	revision bigint NOT NULL DEFAULT 0
+);
+INSERT INTO tag_scorer_state (singleton) VALUES (true) ON CONFLICT DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS tag_classifier (
 	tag_id bigint NOT NULL REFERENCES tag(id) ON DELETE CASCADE,
 	space_id text NOT NULL REFERENCES embedding_space(id),
@@ -123,7 +155,7 @@ CREATE TABLE IF NOT EXISTS tag_classifier (
 	rebuild_target bigint NOT NULL DEFAULT 0,
 	due_at timestamptz NOT NULL DEFAULT now(),
 	last_error text,
-	weights vector(768),
+	weights vector,
 	bias double precision,
 	model_version int,
 	trained_at timestamptz,

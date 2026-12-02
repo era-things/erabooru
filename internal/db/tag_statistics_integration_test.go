@@ -288,7 +288,7 @@ func TestTagRecommendationEvidenceGroups(t *testing.T) {
 	for range 9 {
 		tagTestMedia(t, pool, "evidence-contrast", &opposite)
 	}
-	if err := BeginClassifierRebuild(ctx, pool, time.Now().UnixNano(), ""); err != nil {
+	if err := BeginClassifierRebuild(ctx, pool, time.Now().UnixNano(), "", 0); err != nil {
 		t.Fatal(err)
 	}
 	for {

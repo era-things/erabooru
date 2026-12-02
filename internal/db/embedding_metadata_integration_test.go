@@ -13,7 +13,7 @@ func TestEmbeddingVectorStorageAndNormalization(t *testing.T) {
 	ctx := context.Background()
 	id := tagTestMedia(t, pool, "vector-metadata", nil)
 
-	check := func(wantNorm *float64) {
+	check := func(wantDims *int, wantNorm *float64) {
 		t.Helper()
 		var norm *float64
 		var dimensions *int
@@ -26,33 +26,49 @@ func TestEmbeddingVectorStorageAndNormalization(t *testing.T) {
 			}
 			return
 		}
-		if norm == nil || dimensions == nil || *dimensions != EmbeddingDimensions || math.Abs(*norm-*wantNorm) > 1e-2 {
-			t.Fatalf("incorrect vector metadata: norm=%v (want %v), dimensions=%v", norm, *wantNorm, dimensions)
+		if norm == nil || dimensions == nil || *dimensions != *wantDims || math.Abs(*norm-*wantNorm) > 1e-2 {
+			t.Fatalf("incorrect vector metadata: norm=%v (want %v), dimensions=%v (want %v)", norm, *wantNorm, dimensions, *wantDims)
 		}
 	}
 
-	check(nil)
+	check(nil, nil)
 
-	// halfvec(768) must reject mismatched dimensions at the column type boundary.
-	if _, err := pool.Exec(ctx, `UPDATE media_embedding SET value=$2 WHERE media_id=$1`, id, pgvector.NewHalfVector([]float32{1, 2})); err == nil {
-		t.Fatal("accepted mismatched vector dimension")
+	vecOf := func(dims int, x, y float32) pgvector.Vector {
+		v := make([]float32, dims)
+		v[0] = x
+		v[1] = y
+		return pgvector.NewVector(v)
 	}
 
 	for _, example := range []struct {
-		x, y float32
-		norm float64
-	}{{3, 4, 1}, {0, 2, 1}, {0, 0, 0}} {
+		profile string
+		dims    int
+		x, y    float32
+		norm    float64
+	}{
+		{"test-profile-4", 4, 3, 4, 1},
+		{"test-profile-1152", 1152, 0, 2, 1},
+		{"test-profile-768", 768, 0, 0, 0},
+	} {
 		if _, err := pool.Exec(ctx, `UPDATE media_embedding SET status='queued' WHERE media_id=$1`, id); err != nil {
 			t.Fatal(err)
 		}
-		if err := CompleteEmbedding(ctx, pool, id, "generation", DefaultEmbeddingSpace, tagTestVector(example.x, example.y), "test-profile"); err != nil {
+		if err := CompleteEmbedding(ctx, pool, id, "generation", DefaultEmbeddingSpace, vecOf(example.dims, example.x, example.y), example.profile); err != nil {
 			t.Fatal(err)
 		}
-		check(&example.norm)
+		check(&example.dims, &example.norm)
 	}
 
-	if _, err := pool.Exec(ctx, `UPDATE media_embedding SET value=NULL WHERE media_id=$1`, id); err != nil {
+	// One profile must reject mismatched vector widths at write time.
+	if _, err := pool.Exec(ctx, `UPDATE media_embedding SET status='queued' WHERE media_id=$1`, id); err != nil {
 		t.Fatal(err)
 	}
-	check(nil)
+	if err := CompleteEmbedding(ctx, pool, id, "generation", DefaultEmbeddingSpace, vecOf(8, 1, 0), "test-profile-4"); err == nil {
+		t.Fatal("accepted mismatched vector dimension for existing embedding profile")
+	}
+
+	if _, err := pool.Exec(ctx, `UPDATE media_embedding SET status='ready', value=NULL WHERE media_id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	check(nil, nil)
 }

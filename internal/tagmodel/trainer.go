@@ -13,7 +13,6 @@ import (
 )
 
 const (
-	Dimensions       = 768
 	MinimumPositives = 10
 	WeakLimit        = 256
 	Version          = 1
@@ -39,14 +38,23 @@ type example struct {
 // Dataset retains all explicit rejections and weak contrast examples along with a
 // bounded reservoir sample of positives so training stays in memory.
 type Dataset struct {
+	dims   int
 	rows   []example
 	posIdx []int
 	rng    *rand.Rand
 	Counts [3]int
 }
 
+// Dimensions returns the embedding width observed across added examples.
+func (d *Dataset) Dimensions() int {
+	return d.dims
+}
+
 func (d *Dataset) Add(x []float32, source Source) error {
-	if len(x) != Dimensions || source > Unlabeled {
+	if len(x) == 0 || source > Unlabeled {
+		return nil
+	}
+	if d.dims != 0 && len(x) != d.dims {
 		return nil
 	}
 	var norm float64
@@ -55,6 +63,9 @@ func (d *Dataset) Add(x []float32, source Source) error {
 	}
 	if norm == 0 || math.IsNaN(norm) || math.IsInf(norm, 0) {
 		return nil
+	}
+	if d.dims == 0 {
+		d.dims = len(x)
 	}
 	scale := 1 / math.Sqrt(norm)
 	if source == Positive && len(d.posIdx) >= memoryRows {
@@ -70,7 +81,7 @@ func (d *Dataset) Add(x []float32, source Source) error {
 		d.Counts[source]++
 		return nil
 	}
-	vec := make([]float64, Dimensions)
+	vec := make([]float64, d.dims)
 	for i, v := range x {
 		vec[i] = float64(v) * scale
 	}
@@ -83,7 +94,7 @@ func (d *Dataset) Add(x []float32, source Source) error {
 }
 
 func (d *Dataset) Eligible() bool {
-	return d.Counts[Positive] >= MinimumPositives && d.Counts[Rejection]+d.Counts[Unlabeled] > 0
+	return d.dims > 0 && d.Counts[Positive] >= MinimumPositives && d.Counts[Rejection]+d.Counts[Unlabeled] > 0
 }
 
 // Both sides have mass 0.5. Rejections have at least 4x the per-example
@@ -105,11 +116,11 @@ func (d *Dataset) weights() [3]float64 {
 
 func (d *Dataset) lossAndGrad(ctx context.Context, params []float64, classWeights [3]float64, grad []float64) (float64, error) {
 	clear(grad)
-	w := params[:Dimensions]
-	gradW := grad[:Dimensions]
+	w := params[:d.dims]
+	gradW := grad[:d.dims]
 	loss := 0.5 * regularization * floats.Dot(w, w)
 	floats.AddScaled(gradW, regularization, w)
-	bias := params[Dimensions]
+	bias := params[d.dims]
 	for i := range d.rows {
 		if i&63 == 0 && ctx.Err() != nil {
 			return 0, ctx.Err()
@@ -130,7 +141,7 @@ func (d *Dataset) lossAndGrad(ctx context.Context, params []float64, classWeight
 		}
 		factor := weight * sign * sigmoid
 		floats.AddScaled(gradW, factor, row.x)
-		grad[Dimensions] += factor
+		grad[d.dims] += factor
 	}
 	return loss, nil
 }
@@ -140,12 +151,12 @@ func (d *Dataset) Fit(ctx context.Context, initial []float64) ([]float64, error)
 	if !d.Eligible() {
 		return nil, errors.New("insufficient tag examples")
 	}
-	if len(initial) != Dimensions+1 {
-		initial = make([]float64, Dimensions+1)
+	if len(initial) != d.dims+1 {
+		initial = make([]float64, d.dims+1)
 	}
 	classWeights := d.weights()
-	lastX := make([]float64, Dimensions+1)
-	lastGrad := make([]float64, Dimensions+1)
+	lastX := make([]float64, d.dims+1)
+	lastGrad := make([]float64, d.dims+1)
 	var (
 		lastLoss  float64
 		haveCache bool

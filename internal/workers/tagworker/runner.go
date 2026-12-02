@@ -29,13 +29,17 @@ type Runner struct {
 	pool            *pgxpool.Pool
 	syncDelay       time.Duration
 	contentionDelay time.Duration
+	scorer          *db.TagScorer
+	scorerProfiles  func() []string
 	syncCh          chan struct{}
 	fitCh           chan struct{}
 	wg              sync.WaitGroup
 }
 
+// RunnerOption customizes tagworker.Runner intervals and caches.
 type RunnerOption func(*Runner)
 
+// WithSyncDelay sets the quiet delay before publishing dirty tag statistics.
 func WithSyncDelay(delay time.Duration) RunnerOption {
 	return func(r *Runner) {
 		if delay >= 0 {
@@ -49,6 +53,14 @@ func WithContentionDelay(delay time.Duration) RunnerOption {
 		if delay >= 0 {
 			r.contentionDelay = delay
 		}
+	}
+}
+
+// WithScorer attaches an in-memory TagScorer to keep warm when stats or classifiers change.
+func WithScorer(scorer *db.TagScorer, profiles func() []string) RunnerOption {
+	return func(r *Runner) {
+		r.scorer = scorer
+		r.scorerProfiles = profiles
 	}
 }
 
@@ -106,6 +118,20 @@ func (r *Runner) notifyFit() {
 	}
 }
 
+// WarmScorer refreshes cached scoring matrices for the configured embedding profiles.
+func (r *Runner) WarmScorer(ctx context.Context) {
+	if r == nil || r.scorer == nil || r.scorerProfiles == nil {
+		return
+	}
+	profiles := r.scorerProfiles()
+	if len(profiles) == 0 {
+		return
+	}
+	if err := r.scorer.Warm(ctx, profiles...); err != nil && ctx.Err() == nil {
+		log.Printf("warm tag scorer: %v", err)
+	}
+}
+
 func (r *Runner) runSync(ctx context.Context) {
 	defer r.wg.Done()
 	delay := time.Duration(0)
@@ -136,6 +162,7 @@ func (r *Runner) runSync(ctx context.Context) {
 		}
 		synced, err := db.SyncDirtyTagStatistics(ctx, r.pool)
 		if synced > 0 {
+			r.WarmScorer(ctx)
 			r.notifyFit()
 		}
 		if err != nil {
@@ -178,7 +205,11 @@ func (r *Runner) runFit(ctx context.Context) {
 			}
 			continue
 		}
-		if err := fitBatch(ctx, r.pool, false); err != nil {
+		fitted, err := fitBatch(ctx, r.pool, false)
+		if fitted > 0 {
+			r.WarmScorer(ctx)
+		}
+		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}

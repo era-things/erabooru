@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -32,7 +33,6 @@ func RegisterMediaRoutes(r *gin.Engine, pool *pgxpool.Pool, store *storage.Store
 	r.GET("/api/media/ingestion", mediaIngestionHandler(pool))
 	r.GET("/api/media/:id", getMediaHandler(pool))
 	r.HEAD("/api/media/:id", headMediaHandler(pool))
-	r.GET("/api/media/:id/similar", similarMediaByIDHandler(pool))
 	r.POST("/api/media", uploadMediaHandlerWith(pool, store, queueClient, notifier))
 	r.POST("/api/media/import", func(c *gin.Context) {
 		importMediaHandlerWith(pool, store, queueClient, embed.ActiveProfile(), notifier)(c)
@@ -102,6 +102,8 @@ func listPreviewsHandler(pool *pgxpool.Pool, limiter *processing.InferenceLimite
 			vectorName := "vision"
 			excludeID := ""
 			var vec []float32
+			var profiles []string
+			activeProfiles := embed.ActiveProfile().CompatibleIDs()
 
 			if strings.HasPrefix(vectorQuery, "media:") {
 				raw := strings.TrimSpace(strings.TrimPrefix(vectorQuery, "media:"))
@@ -120,7 +122,7 @@ func listPreviewsHandler(pool *pgxpool.Pool, limiter *processing.InferenceLimite
 					vectorName = desiredName
 				}
 				if excludeID != "" {
-					loaded, actualName, loadErr := db.GetMediaVector(requestCtx, pool, excludeID, desiredName)
+					loaded, actualName, sourceProfile, loadErr := db.GetMediaVector(requestCtx, pool, excludeID, desiredName)
 					if loadErr != nil {
 						log.Printf("load media vector %s: %v", excludeID, loadErr)
 						c.AbortWithStatus(http.StatusInternalServerError)
@@ -130,6 +132,11 @@ func listPreviewsHandler(pool *pgxpool.Pool, limiter *processing.InferenceLimite
 						vectorName = actualName
 					}
 					vec = loaded
+					if sourceProfile != "" && slices.Contains(activeProfiles, sourceProfile) {
+						profiles = activeProfiles
+					} else {
+						profiles = []string{sourceProfile}
+					}
 				}
 			} else {
 				var embedErr error
@@ -139,12 +146,13 @@ func listPreviewsHandler(pool *pgxpool.Pool, limiter *processing.InferenceLimite
 					c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": embedErr.Error()})
 					return
 				}
+				profiles = embed.ActiveProfile().CompatibleIDs()
 			}
 
 			if len(vec) == 0 {
 				items = []db.Media{}
 			} else {
-				items, nextCursor, err = search.SimilarMediaByVector(requestCtx, pool, vectorName, vec, pageSize, cursor, excludeID, tagQuery)
+				items, nextCursor, err = search.SimilarMediaByVector(requestCtx, pool, vectorName, vec, profiles, pageSize, cursor, excludeID, tagQuery)
 				if err != nil {
 					log.Printf("vector media search: %v", err)
 					c.AbortWithStatus(http.StatusInternalServerError)
@@ -233,66 +241,6 @@ func getMediaHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 			"dates":                  dates,
 			"embeddings":             embeddings,
 		})
-	}
-}
-
-func similarMediaByIDHandler(pool *pgxpool.Pool) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		id, ok := idParam(c)
-		if !ok {
-			return
-		}
-		cursor := c.Query("cursor")
-		approximate := c.Query("approximate") == "true"
-		if approximate && cursor != "" {
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "approximate searches return a single page"})
-			return
-		}
-		space := strings.TrimSpace(c.DefaultQuery("space", db.DefaultEmbeddingSpace))
-		limit, err := strconv.Atoi(c.DefaultQuery("limit", "5"))
-		if err != nil || limit < 1 {
-			limit = 5
-		}
-		if limit > 50 {
-			limit = 50
-		}
-		vector, _, err := db.GetMediaVector(c.Request.Context(), pool, id, space)
-		if err != nil {
-			log.Printf("load media embedding %s/%s: %v", id, space, err)
-			c.AbortWithStatus(http.StatusInternalServerError)
-			return
-		}
-		if len(vector) == 0 {
-			c.JSON(http.StatusOK, gin.H{"media": []gin.H{}})
-			return
-		}
-
-		filterExpr, filterErr := db.ActiveHiddenTagFilterValue(c.Request.Context(), pool)
-		if filterErr != nil {
-			log.Printf("load hidden tag filter: %v", filterErr)
-			c.AbortWithStatus(http.StatusInternalServerError)
-			return
-		}
-		filterExpr = strings.TrimSpace(filterExpr)
-
-		var results []db.Media
-		var nextCursor string
-		if approximate {
-			results, err = search.ApproximateSimilarMediaByVector(c.Request.Context(), pool, space, vector, limit, id, filterExpr)
-		} else {
-			results, nextCursor, err = search.SimilarMediaByVector(c.Request.Context(), pool, space, vector, limit, cursor, id, filterExpr)
-		}
-		if errors.Is(err, search.ErrInvalidCursor) {
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid cursor"})
-			return
-		}
-		if err != nil {
-			log.Printf("similar media search: %v", err)
-			c.AbortWithStatus(http.StatusInternalServerError)
-			return
-		}
-
-		c.JSON(http.StatusOK, gin.H{"media": mediaResponses(results, true), "next_cursor": nextCursor})
 	}
 }
 

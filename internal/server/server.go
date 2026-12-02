@@ -67,7 +67,8 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 			pool.Close()
 		}
 	}()
-	tagRunner = tagworker.NewRunner(pool)
+	tagScorer := db.NewTagScorer(pool)
+	tagRunner = tagworker.NewRunner(pool, tagworker.WithScorer(tagScorer, func() []string { return embed.ActiveProfile().CompatibleIDs() }))
 	workers := river.NewWorkers()
 	river.AddWorker(workers, &tagworker.RebuildWorker{DB: pool, Runner: tagRunner})
 	river.AddWorker(workers, &mediaworker.CleanupWorker{Store: store, DB: pool})
@@ -111,7 +112,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	api.RegisterTagRoutes(r, pool)
 	api.RegisterAdminRoutes(r, pool, riverClient, tagRunner, cfg.MetadataImport)
 	api.RegisterSettingsRoutes(r, pool)
-	api.RegisterTagLearningRoutes(r, pool, riverClient, tagRunner)
+	api.RegisterTagLearningRoutes(r, pool, riverClient, tagRunner, tagScorer)
 	api.RegisterStaticRoutes(r, cfg.DevMode)
 
 	s := &Server{

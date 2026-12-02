@@ -23,8 +23,7 @@ func RegisterTagRoutes(r *gin.Engine, pool *pgxpool.Pool) {
 	r.GET("/api/tags", listTagsHandler(pool))
 	r.GET("/api/tags/suggest", suggestTagsHandler(pool))
 	r.GET("/api/tags/review", tagReviewHandler(pool, func() []string {
-		p := embed.ActiveProfile()
-		return []string{p.ID, p.ForImagePreview(false).ID}
+		return embed.ActiveProfile().CompatibleIDs()
 	}))
 }
 

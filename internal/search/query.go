@@ -15,17 +15,33 @@ type clause struct {
 	negative bool
 }
 
-// WhereSQL compiles the small search language to a parameterized SQL expression.
+// WhereSQL compiles the small search language to a parameterized SQL expression
+// evaluated inside a single statement. Contradictory tag filters compile to FALSE.
 // The media table must be aliased as m.
 func WhereSQL(expr string, firstArg int) (string, []any) {
-	parts := []string{}
-	args := []any{}
-	for _, clause := range parseClauses(expr) {
-		part, value, ok := sqlForClause(clause, firstArg+len(args))
+	clauses := parseClauses(expr)
+	parts := make([]string, 0, len(clauses))
+	args := make([]any, 0, len(clauses))
+	pos := make(map[string]bool)
+	neg := make(map[string]bool)
+
+	for _, c := range clauses {
+		if c.field == "" && c.value != "" {
+			if c.negative {
+				neg[c.value] = true
+			} else {
+				pos[c.value] = true
+			}
+			if pos[c.value] && neg[c.value] {
+				return "FALSE", nil
+			}
+		}
+
+		part, value, ok := sqlForClause(c, firstArg+len(args))
 		if !ok {
 			continue
 		}
-		if clause.negative {
+		if c.negative {
 			part = "NOT (" + part + ")"
 		}
 		parts = append(parts, part)
@@ -67,7 +83,7 @@ func sqlForClause(c clause, arg int) (string, any, bool) {
 	}
 	placeholder := fmt.Sprintf("$%d", arg)
 	if c.field == "" {
-		return `EXISTS (SELECT 1 FROM media_tag mt JOIN tag t ON t.id = mt.tag_id WHERE mt.media_id = m.id AND t.name = ` + placeholder + `)`, c.value, true
+		return `EXISTS (SELECT 1 FROM media_tag mt WHERE mt.media_id = m.id AND mt.tag_id = (SELECT id FROM tag WHERE name = ` + placeholder + `))`, c.value, true
 	}
 	switch c.field {
 	case "format":

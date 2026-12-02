@@ -18,18 +18,26 @@ import (
 	"github.com/riverqueue/river"
 )
 
-func RegisterTagLearningRoutes(r *gin.Engine, pool *pgxpool.Pool, client *river.Client[pgx.Tx], notifier tagworker.Notifier) {
-	r.GET("/api/media/:id/tag-recommendations", tagRecommendationsHandler(pool))
+func RegisterTagLearningRoutes(r *gin.Engine, pool *pgxpool.Pool, client *river.Client[pgx.Tx], notifier tagworker.Notifier, scorer *db.TagScorer) {
+	if scorer == nil {
+		scorer = db.NewTagScorer(pool)
+	}
+	r.GET("/api/media/:id/tag-recommendations", tagRecommendationsHandler(scorer))
 	r.POST("/api/media/:id/tag-feedback", tagFeedbackHandler(pool, notifier))
 	r.POST("/api/tags/feedback", tagFeedbackBatchHandler(pool, notifier))
 	r.GET("/api/settings/tag-statistics", tagStatisticsStatusHandler(pool))
 	r.POST("/api/settings/tag-statistics/rebuild", func(c *gin.Context) {
 		profile := c.Query("legacy_profile")
-		if profile != "" && profile != embed.ActiveProfile().ID {
-			c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "Embedding profile changed. Refresh settings."})
-			return
+		var dims int
+		if profile != "" {
+			active := embed.ActiveProfile()
+			if profile != active.ID {
+				c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "Embedding profile changed. Refresh settings."})
+				return
+			}
+			dims = active.Dimensions
 		}
-		if err := queue.Enqueue(c.Request.Context(), client, queue.RebuildTagStatisticsArgs{LegacyProfile: profile}); err != nil {
+		if err := queue.Enqueue(c.Request.Context(), client, queue.RebuildTagStatisticsArgs{LegacyProfile: profile, LegacyDimensions: dims}); err != nil {
 			log.Printf("enqueue tag statistics rebuild: %v", err)
 			c.AbortWithStatus(http.StatusInternalServerError)
 			return
@@ -65,13 +73,13 @@ func tagFeedbackBatchHandler(pool *pgxpool.Pool, notifier tagworker.Notifier) gi
 	}
 }
 
-func tagRecommendationsHandler(pool *pgxpool.Pool) gin.HandlerFunc {
+func tagRecommendationsHandler(scorer *db.TagScorer) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id, ok := idParam(c)
 		if !ok {
 			return
 		}
-		result, err := db.RecommendTags(c.Request.Context(), pool, id)
+		result, err := scorer.RecommendTags(c.Request.Context(), id)
 		if err != nil {
 			tagLearningError(c, err)
 			return

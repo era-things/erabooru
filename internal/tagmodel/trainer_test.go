@@ -7,8 +7,8 @@ import (
 	"testing"
 )
 
-func testUnitVector(x, y float32) []float32 {
-	v := make([]float32, Dimensions)
+func testUnitVector(dims int, x, y float32) []float32 {
+	v := make([]float32, dims)
 	v[0] = x
 	v[1] = y
 	return v
@@ -20,7 +20,8 @@ func scoreExample(params []float64, x []float32) float64 {
 		norm += float64(v) * float64(v)
 	}
 	scale := 1 / math.Sqrt(norm)
-	dot := params[Dimensions]
+	dims := len(x)
+	dot := params[dims]
 	for i, v := range x {
 		dot += params[i] * float64(v) * scale
 	}
@@ -28,46 +29,57 @@ func scoreExample(params []float64, x []float32) float64 {
 }
 
 func TestDatasetFitSeparatesClasses(t *testing.T) {
-	var d Dataset
-	for i := range MinimumPositives {
-		if err := d.Add(testUnitVector(1, float32(i)*0.02), Positive); err != nil {
+	for _, dims := range []int{4, 1152} {
+		var d Dataset
+		for i := range MinimumPositives {
+			if err := d.Add(testUnitVector(dims, 1, float32(i)*0.02), Positive); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Mismatched dimensions must be ignored without corrupting the dataset width.
+		if err := d.Add([]float32{1, 0}, Rejection); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := d.Add(testUnitVector(-1, 0), Rejection); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.Add(testUnitVector(0, 1), Unlabeled); err != nil {
-		t.Fatal(err)
-	}
-	if !d.Eligible() {
-		t.Fatalf("expected dataset to be eligible: counts=%v", d.Counts)
-	}
+		if err := d.Add(testUnitVector(dims, -1, 0), Rejection); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Add(testUnitVector(dims, 0, 1), Unlabeled); err != nil {
+			t.Fatal(err)
+		}
+		if d.Dimensions() != dims || !d.Eligible() {
+			t.Fatalf("dims=%d: expected dataset to be eligible: gotDims=%d counts=%v", dims, d.Dimensions(), d.Counts)
+		}
 
-	params, err := d.Fit(context.Background(), nil)
-	if err != nil {
-		t.Fatalf("Fit failed: %v", err)
-	}
-	if posScore := scoreExample(params, testUnitVector(1, 0)); posScore <= Margin {
-		t.Fatalf("positive score = %v, want > %v", posScore, Margin)
-	}
-	if rejScore := scoreExample(params, testUnitVector(-1, 0)); rejScore >= -Margin {
-		t.Fatalf("rejection score = %v, want < %v", rejScore, -Margin)
+		// Mismatched warm-start lengths must reset safely instead of failing.
+		params, err := d.Fit(context.Background(), make([]float64, dims+5))
+		if err != nil {
+			t.Fatalf("Fit(%d) failed: %v", dims, err)
+		}
+		if len(params) != dims+1 {
+			t.Fatalf("len(params) = %d, want %d", len(params), dims+1)
+		}
+		if posScore := scoreExample(params, testUnitVector(dims, 1, 0)); posScore <= Margin {
+			t.Fatalf("positive score = %v, want > %v", posScore, Margin)
+		}
+		if rejScore := scoreExample(params, testUnitVector(dims, -1, 0)); rejScore >= -Margin {
+			t.Fatalf("rejection score = %v, want < %v", rejScore, -Margin)
+		}
 	}
 }
 
 func TestDatasetReservoirKeepsRejectionsAndBoundsMemory(t *testing.T) {
+	const dims = 8
 	var d Dataset
 	totalPos := memoryRows + 128
 	for i := range totalPos {
-		if err := d.Add(testUnitVector(1, float32(i%5)*0.01), Positive); err != nil {
+		if err := d.Add(testUnitVector(dims, 1, float32(i%5)*0.01), Positive); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := d.Add(testUnitVector(-1, 0), Rejection); err != nil {
+	if err := d.Add(testUnitVector(dims, -1, 0), Rejection); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Add(testUnitVector(-0.8, 0.2), Unlabeled); err != nil {
+	if err := d.Add(testUnitVector(dims, -0.8, 0.2), Unlabeled); err != nil {
 		t.Fatal(err)
 	}
 
@@ -86,10 +98,10 @@ func TestDatasetReservoirKeepsRejectionsAndBoundsMemory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fit failed: %v", err)
 	}
-	if posScore := scoreExample(params, testUnitVector(1, 0)); posScore <= Margin {
+	if posScore := scoreExample(params, testUnitVector(dims, 1, 0)); posScore <= Margin {
 		t.Fatalf("positive score = %v, want > %v", posScore, Margin)
 	}
-	if rejScore := scoreExample(params, testUnitVector(-1, 0)); rejScore >= 0 {
+	if rejScore := scoreExample(params, testUnitVector(dims, -1, 0)); rejScore >= 0 {
 		t.Fatalf("rejection score = %v, want < 0", rejScore)
 	}
 }
@@ -97,9 +109,9 @@ func TestDatasetReservoirKeepsRejectionsAndBoundsMemory(t *testing.T) {
 func TestDatasetFitHonorsContextCancel(t *testing.T) {
 	var d Dataset
 	for i := range MinimumPositives {
-		_ = d.Add(testUnitVector(1, float32(i)*0.01), Positive)
+		_ = d.Add(testUnitVector(8, 1, float32(i)*0.01), Positive)
 	}
-	_ = d.Add(testUnitVector(-1, 0), Rejection)
+	_ = d.Add(testUnitVector(8, -1, 0), Rejection)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

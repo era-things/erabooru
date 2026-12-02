@@ -20,6 +20,7 @@ func TestRunnerNilSafety(t *testing.T) {
 	r.Start(context.Background())
 	r.NotifySync()
 	r.NotifyPool()
+	r.WarmScorer(context.Background())
 	r.Wait()
 }
 
@@ -47,9 +48,9 @@ func TestRunnerEventDrivenSyncAndClassifierSchedule(t *testing.T) {
 		}
 	})
 
-	vec := make([]float32, db.EmbeddingDimensions)
+	vec := make([]float32, 64)
 	vec[0] = 1
-	opp := make([]float32, db.EmbeddingDimensions)
+	opp := make([]float32, 64)
 	opp[0] = -1
 	for i := range tagmodel.MinimumPositives + 1 {
 		id := fmt.Sprintf("%s%02d", prefix, i)
@@ -173,7 +174,7 @@ func TestRunnerRetriesLockedDirtyRowsAfterRollback(t *testing.T) {
 		_, _ = pool.Exec(context.Background(), `DELETE FROM media WHERE id=$1`, id)
 	})
 
-	vec := make([]float32, db.EmbeddingDimensions)
+	vec := make([]float32, 64)
 	vec[0] = 1
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -262,9 +263,9 @@ func TestRunnerBacksOffOnClassifierLockContention(t *testing.T) {
 		}
 	})
 
-	vec := make([]float32, db.EmbeddingDimensions)
+	vec := make([]float32, 64)
 	vec[0] = 1
-	opp := make([]float32, db.EmbeddingDimensions)
+	opp := make([]float32, 64)
 	opp[0] = -1
 	for i := range tagmodel.MinimumPositives + 1 {
 		id := fmt.Sprintf("%s%02d", prefix, i)
@@ -352,5 +353,75 @@ func TestRunnerBacksOffOnClassifierLockContention(t *testing.T) {
 			t.Fatalf("classifier fit did not recover after contention backoff: processed=%d revision=%d err=%v", processed, revision, err)
 		}
 		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func TestRunnerWarmsTagScorerOnSync(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("set TEST_DATABASE_DSN to an isolated test database")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	pool, err := db.Open(ctx, &config.Config{PostgresDSN: dsn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	prefix := fmt.Sprintf("warm-%d-", time.Now().UnixNano())
+	tag := prefix + "tag"
+	id := prefix + "a"
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM tag WHERE name=$1`, tag)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM media WHERE id=$1`, id)
+	})
+
+	vec := make([]float32, 32)
+	vec[0] = 1
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertQueuedMedia(ctx, tx, id, "gen", "warm.png", 10, time.Now()); err != nil {
+		tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := db.CompleteIngestionTx(ctx, tx, db.Media{ID: id, Generation: "gen", Format: "png", Width: 10, Height: 10, Size: 10}); err != nil {
+		tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := db.ImportEmbeddingTx(ctx, tx, id, "gen", pgvector.NewVector(vec), "warm-profile"); err != nil {
+		tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetMediaTags(ctx, pool, id, []string{tag}); err != nil {
+		t.Fatal(err)
+	}
+
+	scorer := db.NewTagScorer(pool)
+	runnerCtx, stopRunner := context.WithCancel(ctx)
+	runner := NewRunner(pool, WithSyncDelay(25*time.Millisecond), WithScorer(scorer, func() []string { return []string{"warm-profile"} }))
+	runner.Start(runnerCtx)
+	defer func() {
+		stopRunner()
+		runner.Wait()
+	}()
+
+	runner.NotifySync()
+	deadline := time.Now().Add(5 * time.Second)
+	for scorer.Revision() < 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("runner did not warm TagScorer after sync (revision=%d)", scorer.Revision())
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	recs, err := scorer.RecommendTags(ctx, id)
+	if err != nil || !recs.EmbeddingReady {
+		t.Fatalf("expected warmed scorer to evaluate media cleanly: recs=%+v err=%v", recs, err)
 	}
 }

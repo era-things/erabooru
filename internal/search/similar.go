@@ -12,17 +12,7 @@ import (
 	pgvector "github.com/pgvector/pgvector-go"
 )
 
-func SimilarMediaByVector(ctx context.Context, pool *pgxpool.Pool, vectorName string, query []float32, limit int, cursor, excludeID, filterExpr string) ([]db.Media, string, error) {
-	return similarMediaByVector(ctx, pool, vectorName, query, limit, cursor, excludeID, filterExpr, false)
-}
-
-// ApproximateSimilarMediaByVector returns a single shortlist without a cursor.
-func ApproximateSimilarMediaByVector(ctx context.Context, pool *pgxpool.Pool, vectorName string, query []float32, limit int, excludeID, filterExpr string) ([]db.Media, error) {
-	items, _, err := similarMediaByVector(ctx, pool, vectorName, query, limit, "", excludeID, filterExpr, true)
-	return items, err
-}
-
-func similarMediaByVector(ctx context.Context, pool *pgxpool.Pool, vectorName string, query []float32, limit int, cursor, excludeID, filterExpr string, approximate bool) ([]db.Media, string, error) {
+func SimilarMediaByVector(ctx context.Context, pool *pgxpool.Pool, vectorName string, query []float32, profiles []string, limit int, cursor, excludeID, filterExpr string) ([]db.Media, string, error) {
 	if limit <= 0 || len(query) == 0 {
 		return []db.Media{}, "", nil
 	}
@@ -34,16 +24,22 @@ func similarMediaByVector(ctx context.Context, pool *pgxpool.Pool, vectorName st
 		return nil, "", err
 	}
 
-	norm, _ := db.NormalizeVector(query)
-	args := []any{pgvector.NewHalfVector(norm)}
-	conditions := []string{"me.status = 'ready'", "m.status = 'ready'", "me.value IS NOT NULL"}
-	useVisionIndex := vectorName == db.DefaultEmbeddingSpace
-	if useVisionIndex {
-		// Literal space_id lets PostgreSQL match media_embedding_vision_hnsw_idx.
-		conditions = append(conditions, "me.space_id = 'vision'")
-	} else {
-		args = append(args, vectorName)
-		conditions = append(conditions, fmt.Sprintf("me.space_id = $%d", len(args)))
+	norm, queryNorm := db.NormalizeVector(query)
+	if queryNorm == 0 {
+		return []db.Media{}, "", nil
+	}
+	args := []any{pgvector.NewHalfVector(norm), vectorName, len(norm)}
+	distExpr := "CASE WHEN vector_dims(me.value) = $3 THEN me.value <#> $1::halfvec END"
+	conditions := []string{
+		"me.space_id = $2",
+		"me.status = 'ready'",
+		"m.status = 'ready'",
+		"me.value IS NOT NULL",
+		"vector_dims(me.value) = $3",
+	}
+	if len(profiles) > 0 {
+		args = append(args, profiles)
+		conditions = append(conditions, fmt.Sprintf("me.profile = ANY($%d)", len(args)))
 	}
 	if excludeID != "" {
 		args = append(args, excludeID)
@@ -56,35 +52,16 @@ func similarMediaByVector(ctx context.Context, pool *pgxpool.Pool, vectorName st
 	}
 	if position.ID != "" {
 		args = append(args, position.Distance, position.ID)
-		conditions = append(conditions, fmt.Sprintf("(me.value <#> $1::halfvec(768), m.id) > ($%d, $%d)", len(args)-1, len(args)))
+		conditions = append(conditions, fmt.Sprintf("(%s, m.id) > ($%d, $%d)", distExpr, len(args)-1, len(args)))
 	}
 	args = append(args, limit+1)
 	conditionSQL := " WHERE " + strings.Join(conditions, " AND ")
 	limitPlaceholder := fmt.Sprintf("$%d", len(args))
 
-	// Adding zero to the sort expression keeps PostgreSQL from matching the
-	// approximate index, including when it can incrementally sort by ID.
 	exactSQL := fmt.Sprintf(`SELECT m.id, m.generation, m.original_name, m.format, m.width, m.height, m.duration, m.size, m.uploaded_at,
-       me.value <#> $1::halfvec(768) AS distance
+       %s AS distance
 FROM media_embedding me JOIN media m ON m.id = me.media_id%s
-ORDER BY (me.value <#> $1::halfvec(768)) + 0, m.id LIMIT %s`, conditionSQL, limitPlaceholder)
-	if approximate && useVisionIndex {
-		knnSQL := fmt.Sprintf(`WITH knn AS MATERIALIZED (
-	SELECT m.id, m.generation, m.original_name, m.format, m.width, m.height, m.duration, m.size, m.uploaded_at,
-	       (me.value <#> $1::halfvec(768)) AS distance
-	FROM media_embedding me JOIN media m ON m.id = me.media_id%s
-	ORDER BY me.value <#> $1::halfvec(768) LIMIT %s
-)
-SELECT id, generation, original_name, format, width, height, duration, size, uploaded_at, distance
-FROM knn ORDER BY distance, id`, conditionSQL, limitPlaceholder)
-		var items []db.Media
-		err := db.WithReadTx(ctx, pool, func(tx pgx.Tx) error {
-			var err error
-			items, err = queryVectorShortlist(ctx, tx, limit, knnSQL, exactSQL, args, scanSimilarRow)
-			return err
-		})
-		return items, "", err
-	}
+ORDER BY distance, m.id LIMIT %s`, distExpr, conditionSQL, limitPlaceholder)
 	rows, err := pool.Query(ctx, exactSQL, args...)
 	if err != nil {
 		return nil, "", err

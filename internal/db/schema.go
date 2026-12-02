@@ -13,6 +13,8 @@ import (
 const (
 	schemaLock        int64 = 731926484
 	mainSchemaVersion       = 6
+	v10SchemaVersion        = 10
+	v11SchemaVersion        = 11
 )
 
 //go:embed schema.sql
@@ -20,6 +22,12 @@ var schemaSQL string
 
 //go:embed upgrade_from_main.sql
 var upgradeFromMainSQL string
+
+//go:embed upgrade_from_v10.sql
+var upgradeFromV10SQL string
+
+//go:embed upgrade_from_v11.sql
+var upgradeFromV11SQL string
 
 func bootstrapSchema(ctx context.Context, cfg *pgx.ConnConfig) error {
 	conn, err := pgx.ConnectConfig(ctx, cfg)
@@ -66,7 +74,7 @@ SELECT to_regclass(format('%I.media', current_schema())) IS NOT NULL AND NOT EXI
 			return err
 		}
 	}
-	if version != 0 && version != mainSchemaVersion && version != currentSchemaVersion {
+	if version != 0 && version != mainSchemaVersion && version != v10SchemaVersion && version != v11SchemaVersion && version != currentSchemaVersion {
 		return fmt.Errorf("unsupported schema version %d; reset the PostgreSQL volume before starting this version", version)
 	}
 	if version < currentSchemaVersion {
@@ -74,12 +82,27 @@ SELECT to_regclass(format('%I.media', current_schema())) IS NOT NULL AND NOT EXI
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsWorkerLock); err != nil {
 			return err
 		}
-		if version == mainSchemaVersion {
+		switch version {
+		case mainSchemaVersion:
 			if _, err := tx.Exec(ctx, upgradeFromMainSQL); err != nil {
+				return err
+			}
+		case v10SchemaVersion:
+			if _, err := tx.Exec(ctx, upgradeFromV10SQL); err != nil {
+				return err
+			}
+		case v11SchemaVersion:
+			if _, err := tx.Exec(ctx, upgradeFromV11SQL); err != nil {
 				return err
 			}
 		}
 		if _, err := tx.Exec(ctx, schemaSQL); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO embedding_profile (space_id, profile, dimensions)
+SELECT DISTINCT ON (space_id, profile) space_id, profile, vector_dims(value)
+FROM media_embedding WHERE profile <> '' AND value IS NOT NULL
+ORDER BY space_id, profile ON CONFLICT DO NOTHING`); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO hidden_tag_filter (value) VALUES ('') ON CONFLICT DO NOTHING`); err != nil {
@@ -99,7 +122,10 @@ ON CONFLICT (singleton) DO UPDATE SET version=EXCLUDED.version`, currentSchemaVe
 		return err
 	}
 	if !initialized {
-		return rebuildTagStatisticsTx(ctx, tx)
+		if err := rebuildTagStatisticsTx(ctx, tx); err != nil {
+			return err
+		}
+		return bumpTagScorerRevisionTx(ctx, tx)
 	}
 	return nil
 }

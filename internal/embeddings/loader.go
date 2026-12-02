@@ -105,9 +105,13 @@ func Load(dir string) error {
 		}
 
 		size := resolveSpatialSize(inputs)
+		var probedDims int
 		if size == 0 {
 			size, loadErr = resolveDynamicVisionSize(func(size int) error {
-				_, err := runVisionModelBatch(make([]float32, 3*size*size), size, 1)
+				vecs, err := runVisionModelBatch(make([]float32, 3*size*size), size, 1)
+				if err == nil && len(vecs) > 0 {
+					probedDims = len(vecs[0])
+				}
 				return err
 			})
 			if loadErr != nil {
@@ -115,6 +119,25 @@ func Load(dir string) error {
 			}
 		}
 		inputSpatialSize.Store(int64(size))
+
+		outputDims := outputEmbeddingDims(outputs, outputName)
+		if outputDims <= 0 {
+			outputDims = probedDims
+		}
+		if outputDims <= 0 {
+			vecs, err := runVisionModelBatch(make([]float32, 3*size*size), size, 1)
+			if err != nil {
+				loadErr = fmt.Errorf("probe vision output dimensions: %w", err)
+				return
+			}
+			if len(vecs) > 0 {
+				outputDims = len(vecs[0])
+			}
+		}
+		if outputDims <= 0 {
+			loadErr = fmt.Errorf("vision model %q returned empty embedding", outputName)
+			return
+		}
 
 		tk, err := pretrained.FromFile(filepath.Join(dir, "tokenizer.json"))
 		if err != nil {
@@ -164,6 +187,10 @@ func Load(dir string) error {
 			loadErr = fmt.Errorf("text model exposes no float tensor outputs (available: %s)", strings.Join(availableTextOutputs, ", "))
 			return
 		}
+		if textDims := outputEmbeddingDims(textOutputs, textOutputName); textDims > 0 && textDims != outputDims {
+			loadErr = fmt.Errorf("vision output dimensions (%d) do not match text output dimensions (%d)", outputDims, textDims)
+			return
+		}
 
 		textSess, loadErr = ort.NewDynamicAdvancedSession(
 			textPath,
@@ -172,11 +199,24 @@ func Load(dir string) error {
 			sessionOpts,
 		)
 		if loadErr == nil {
-			loadErr = loadProfile(dir, InputSpatialSize())
+			loadErr = loadProfile(dir, InputSpatialSize(), outputDims)
 		}
 		ready.Store(loadErr == nil)
 	})
 	return loadErr
+}
+
+func outputEmbeddingDims(outputs []ort.InputOutputInfo, name string) int {
+	for _, output := range outputs {
+		if output.Name != name || len(output.Dimensions) == 0 {
+			continue
+		}
+		if dims := int(output.Dimensions[len(output.Dimensions)-1]); dims > 0 {
+			return dims
+		}
+		return 0
+	}
+	return 0
 }
 
 func chooseFloatOutput(outputs []ort.InputOutputInfo, names ...string) string {

@@ -36,13 +36,15 @@ BEGIN
 				error = 'Legacy embedding has invalid dimensions. Use Repair media processing in Settings to regenerate it.'
 			WHERE value IS NOT NULL AND vector_dims(value) <> 768;
 		ALTER TABLE media_embedding
-			ALTER COLUMN value TYPE halfvec(768) USING (
+			ALTER COLUMN value TYPE halfvec USING (
 				CASE
 					WHEN value IS NOT NULL AND vector_norm(value) > 0
-						THEN l2_normalize(value::vector(768))::halfvec(768)
-					ELSE value::vector(768)::halfvec(768)
+						THEN l2_normalize(value)::halfvec
+					ELSE value::halfvec
 				END
 			);
+		ALTER TABLE tag_classifier
+			ALTER COLUMN weights TYPE vector;
 		UPDATE tag_statistics_state SET initialized = false;
 		UPDATE tag_classifier SET revision = revision + 1, due_at = now(), last_error = NULL;
 	END IF;

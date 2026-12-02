@@ -35,7 +35,8 @@ func TestNativeVisionBatchMatchesIndividual(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(batch[i]) != 768 || len(single[0]) != 768 {
+		dims := ActiveProfile().Dimensions
+		if dims <= 0 || len(batch[i]) != dims || len(single[0]) != dims {
 			t.Fatal("unexpected embedding dimension")
 		}
 		var cosine float32

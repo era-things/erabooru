@@ -90,7 +90,7 @@ func TagReviewMedia(ctx context.Context, pool any, tag, profile, filter string, 
 			)
 		}
 		if requirePositive {
-			conditions = append(conditions, "(e.value <#> $1::halfvec(768)) < 0")
+			conditions = append(conditions, "(e.value <#> $1::halfvec) < 0")
 		}
 		where, filterArgs := WhereSQL(filter, len(args)+1)
 		args = append(args, filterArgs...)
@@ -99,7 +99,7 @@ func TagReviewMedia(ctx context.Context, pool any, tag, profile, filter string, 
 		}
 		if position.ID != "" {
 			args = append(args, position.Distance, position.ID)
-			conditions = append(conditions, fmt.Sprintf("((e.value <#> $1::halfvec(768)) - $2::float8, m.id) > ($%d, $%d)", len(args)-1, len(args)))
+			conditions = append(conditions, fmt.Sprintf("((e.value <#> $1::halfvec) - $2::float8, m.id) > ($%d, $%d)", len(args)-1, len(args)))
 		}
 		args = append(args, limit+1)
 		conditionSQL := strings.Join(conditions, " AND ")
@@ -107,7 +107,7 @@ func TagReviewMedia(ctx context.Context, pool any, tag, profile, filter string, 
 
 		// The bias-adjusted sort expression keeps cursor pages on an exact scan.
 		exactSQL := fmt.Sprintf(`SELECT m.id, m.generation, m.original_name, m.format, m.width, m.height,
-       ((e.value <#> $1::halfvec(768)) - $2::float8) AS distance
+       ((e.value <#> $1::halfvec) - $2::float8) AS distance
 FROM media_embedding e
 JOIN media m ON m.id = e.media_id%s
 WHERE %s
@@ -132,9 +132,8 @@ ORDER BY distance, m.id LIMIT %s`, join, conditionSQL, limitPlaceholder)
 }
 
 func loadTagReviewModel(ctx context.Context, tx pgx.Tx, tag, profile string, representatives bool) (queryVec pgvector.HalfVector, bias float64, tagID int64, requirePositive bool, ok bool, err error) {
+	var in tagmodel.TagInput
 	var (
-		posCount     int64
-		negCount     int64
 		posSum       *pgvector.Vector
 		negSum       *pgvector.Vector
 		weights      *pgvector.Vector
@@ -149,7 +148,7 @@ LEFT JOIN tag_classifier c ON c.tag_id = s.tag_id AND c.space_id = s.space_id AN
 WHERE t.name = $1 AND t.name <> 'tagme'
   AND s.space_id = 'vision' AND s.profile = $2 AND s.profile <> ''
   AND s.positive_count > 0`, tag, profile).Scan(
-		&tagID, &posCount, &posSum, &negCount, &negSum, &weights, &modelBias, &modelVersion,
+		&tagID, &in.PositiveCount, &posSum, &in.NegativeCount, &negSum, &weights, &modelBias, &modelVersion,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return queryVec, 0, 0, false, false, nil
@@ -157,29 +156,29 @@ WHERE t.name = $1 AND t.name <> 'tagme'
 	if err != nil {
 		return queryVec, 0, 0, false, false, fmt.Errorf("tag review model: %w", err)
 	}
+	in.TagID = tagID
+	if posSum != nil {
+		in.PositiveSum = posSum.Slice()
+	}
+	if negSum != nil {
+		in.NegativeSum = negSum.Slice()
+	}
+	if weights != nil {
+		in.Weights = weights.Slice()
+	}
+	if modelBias != nil {
+		in.Bias = *modelBias
+	}
+	if modelVersion != nil {
+		in.ModelVersion = *modelVersion
+	}
 
-	if !representatives && posCount >= tagmodel.MinimumPositives && weights != nil && modelBias != nil && modelVersion != nil && *modelVersion == tagmodel.Version {
-		raw := weights.Slice()
-		if unit, norm := db.NormalizeVector(raw); norm > 0 {
-			return pgvector.NewHalfVector(unit), *modelBias / norm, tagID, false, true, nil
-		}
-		return pgvector.NewHalfVector(raw), *modelBias, tagID, false, true, nil
-	}
-	if posSum == nil {
+	qv, hasModel := tagmodel.BuildQueryVector(in, representatives)
+	if !hasModel {
 		return queryVec, 0, 0, false, false, nil
 	}
-	posUnit, posNorm := db.NormalizeVector(posSum.Slice())
-	if posNorm == 0 {
-		return queryVec, 0, 0, false, false, nil
-	}
-	if !representatives && negCount > 0 && negSum != nil {
-		if negUnit, negNorm := db.NormalizeVector(negSum.Slice()); negNorm > 0 {
-			for i := range posUnit {
-				posUnit[i] -= 0.5 * negUnit[i]
-			}
-		}
-	}
-	return pgvector.NewHalfVector(posUnit), 0, tagID, !representatives, true, nil
+	vec32, scaledBias := qv.Float32UnitScaled()
+	return pgvector.NewHalfVector(vec32), scaledBias, tagID, !representatives && !qv.IsClassifier, true, nil
 }
 
 func scanTagReviewRow(row pgx.Row, m *db.Media) (vectorCursor, error) {
