@@ -341,7 +341,7 @@ func (e *Engine) sessionOptionsWithCUDA() (*ort.SessionOptions, func()) {
 		}
 		return options, cleanup
 	}
-	if err := cudaOpts.Destroy(); err != nil {
+	if destroyErr := cudaOpts.Destroy(); destroyErr != nil {
 		log.Printf("embeddings: warning: failed to release CUDA provider options: %v", destroyErr)
 	}
 	log.Printf("embeddings: using CUDA execution provider for ONNX Runtime sessions")
