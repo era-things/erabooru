@@ -13,7 +13,7 @@
 		name,
 		autofocus = false,
 		oncommit
-	} = $props<{
+	}: {
 		value: string;
 		placeholder?: string;
 		disabled?: boolean;
@@ -23,7 +23,7 @@
 		name?: string;
 		autofocus?: boolean;
 		oncommit?: (event: { value: string; nativeEvent: KeyboardEvent }) => void;
-	}>();
+	} = $props();
 
 	const fallbackId = $props.id();
 	const resolvedId = $derived(id ?? fallbackId);

@@ -82,10 +82,9 @@
 		class="rounded border px-3 py-1 disabled:opacity-50"
 		disabled={starting || active || !status}
 		onclick={rebuild}
-		>{starting || active
-			? 'Rebuilding tag recommendations...'
-			: 'Rebuild tag recommendations'}</button
 	>
+		{starting || active ? 'Rebuilding tag recommendations...' : 'Rebuild tag recommendations'}
+	</button>
 	<div aria-live="polite" class="space-y-1 text-sm text-gray-600">
 		{#if active}
 			<progress aria-label="Rebuilding tag recommendations" class="block w-60"></progress>
@@ -105,6 +104,7 @@
 		{/if}
 	</div>
 	{#if error}<p role="alert" class="text-sm text-red-700">{error}</p>
-		<button class="text-sm underline" onclick={() => void poller.start()}>Refresh status</button
-		>{/if}
+		<button class="text-sm underline" onclick={() => void poller.start()}>
+			Refresh status
+		</button>{/if}
 </section>

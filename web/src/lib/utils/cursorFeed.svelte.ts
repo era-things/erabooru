@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import { createRequest } from './request.svelte';
 
 export interface CursorPage<Item> {
@@ -11,7 +12,7 @@ export function mergeUniqueById<Item extends { id: string }>(
 	append: boolean
 ): Item[] {
 	if (!append) return [...incoming];
-	const existing = new Set(current.map((item) => item.id));
+	const existing = new SvelteSet(current.map((item) => item.id));
 	return [...current, ...incoming.filter((item) => !existing.has(item.id))];
 }
 

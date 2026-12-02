@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { MediaPreviewItem } from '$lib/types/media';
 	import { mediaBorderClass } from '$lib/utils/media_utils';
-	let { item } = $props<{ item: MediaPreviewItem }>();
+	let { item }: { item: MediaPreviewItem } = $props();
 
 	const needsCrop = $derived(item.cropped);
 	const aspectRatioStyle = $derived(

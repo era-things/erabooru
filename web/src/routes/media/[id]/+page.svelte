@@ -263,8 +263,10 @@
 					<button
 						class="rounded bg-blue-500 px-4 py-2 text-white"
 						disabled={mutation !== 'idle'}
-						onclick={() => (edit = !edit)}>{edit ? 'Cancel' : 'Edit'} tags</button
+						onclick={() => (edit = !edit)}
 					>
+						{edit ? 'Cancel' : 'Edit'} tags
+					</button>
 					{#if edit}
 						<div class="flex flex-col gap-2">
 							<label for="tags-input" class="font-semibold">Tags</label>
@@ -277,8 +279,10 @@
 							<button
 								class="self-start rounded bg-green-500 px-4 py-2 text-white"
 								disabled={mutation !== 'idle'}
-								onclick={saveTags}>{mutation === 'saving' ? 'Saving...' : 'Save changes'}</button
+								onclick={saveTags}
 							>
+								{mutation === 'saving' ? 'Saving...' : 'Save changes'}
+							</button>
 						</div>
 					{/if}
 				</div>

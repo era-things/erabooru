@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import TabNav from '$lib/components/TabNav.svelte';
@@ -116,8 +117,8 @@
 		notice = '';
 		const ids = [...selected];
 		const tagName = active;
-		const succeeded = new Set<string>();
-		const missing = new Set<string>();
+		const succeeded = new SvelteSet<string>();
+		const missing = new SvelteSet<string>();
 		let countChange = 0;
 		try {
 			for (let i = 0; i < ids.length; i += MEDIA_BATCH_SIZE) {
@@ -182,8 +183,9 @@
 					<a
 						href={`/?q=${encodeURIComponent(tag.name)}`}
 						class="pointer-events-auto relative text-blue-500 visited:text-blue-500 hover:underline"
-						>{tag.name}</a
 					>
+						{tag.name}
+					</a>
 					<span class="pointer-events-none text-sm text-gray-500">{tag.count}</span>
 				</li>
 			{/each}
@@ -228,23 +230,31 @@
 						<button
 							class="rounded bg-blue-600 px-3 py-1.5 text-sm text-white disabled:opacity-40"
 							disabled={!selected.length || saving || loading}
-							onclick={() => apply('accept')}>Add tag</button
+							onclick={() => apply('accept')}
 						>
+							Add tag
+						</button>
 						<button
 							class="rounded border border-gray-300 px-3 py-1.5 text-sm disabled:opacity-40"
 							disabled={!selected.length || saving || loading}
-							onclick={() => apply('reject')}>Reject</button
+							onclick={() => apply('reject')}
 						>
+							Reject
+						</button>
 						<button
 							class="text-sm text-blue-500 disabled:opacity-40"
 							disabled={!media.length || saving || loading}
-							onclick={() => (selected = media.map((item) => item.id))}>Select all</button
+							onclick={() => (selected = media.map((item) => item.id))}
 						>
+							Select all
+						</button>
 						<button
 							class="text-sm text-gray-500 disabled:opacity-40"
 							disabled={!selected.length || saving}
-							onclick={() => (selected = [])}>Clear</button
+							onclick={() => (selected = [])}
 						>
+							Clear
+						</button>
 						{#if saving}<span class="text-sm text-gray-500">Saving…</span>{/if}
 					</div>
 				</div>
@@ -254,8 +264,10 @@
 					{#if !selected.length}<button
 							class="mb-3 text-blue-500"
 							disabled={loading || saving}
-							onclick={() => load(active)}>Try again</button
-						>{/if}
+							onclick={() => load(active)}
+						>
+							Try again
+						</button>{/if}
 				{/if}
 				<div class="grid grid-cols-2 gap-3 lg:grid-cols-4 xl:grid-cols-5">
 					{#each media as item (item.id)}
@@ -279,14 +291,18 @@
 								/>
 								<span
 									class="absolute top-2 left-2 flex h-6 w-6 items-center justify-center rounded border border-gray-400 bg-white text-blue-600"
-									aria-hidden="true">{selected.includes(item.id) ? '✓' : ''}</span
+									aria-hidden="true"
 								>
+									{selected.includes(item.id) ? '✓' : ''}
+								</span>
 							</button>
 							<a
 								href={`/media/${item.id}`}
 								class="block truncate px-2 py-1 text-xs text-blue-500 hover:underline"
-								title={item.original_name}>View file</a
+								title={item.original_name}
 							>
+								View file
+							</a>
 						</div>
 					{/each}
 				</div>
@@ -297,8 +313,10 @@
 				{#if nextCursor}<button
 						class="mt-4 rounded border border-gray-300 px-4 py-2 disabled:opacity-40"
 						disabled={loading || saving}
-						onclick={() => load(active, true)}>Load more</button
-					>{/if}
+						onclick={() => load(active, true)}
+					>
+						Load more
+					</button>{/if}
 			</section>
 		{/if}
 	</main>
