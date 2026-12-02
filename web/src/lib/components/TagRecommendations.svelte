@@ -1,15 +1,19 @@
 <script lang="ts">
-	import { fetchTagRecommendations } from '$lib/api';
-	import type { TagRecommendationsResponse, TagFeedbackAction } from '$lib/api';
-	import type { MediaDetail } from '$lib/types/media';
-	import { createRequest } from '$lib/utils/request.svelte';
+	import { fetchTagRecommendations } from '#lib/api.ts';
+	import type { TagRecommendationsResponse, TagFeedbackAction } from '#lib/api.ts';
+	import { createRequest } from '#lib/utils/request.svelte.ts';
+	import { watch } from 'runed';
 
 	let {
-		media,
+		mediaId,
+		visionReady,
+		refreshRevision,
 		disabled = false,
 		onfeedback
 	}: {
-		media: MediaDetail;
+		mediaId: string;
+		visionReady: boolean;
+		refreshRevision: number;
 		disabled?: boolean;
 		onfeedback: (tag: string, action: TagFeedbackAction) => Promise<void>;
 	} = $props();
@@ -23,34 +27,24 @@
 	);
 	let negativeOpen = $state(false);
 	let lowEvidenceOpen = $state(false);
-	let currentMediaID = '';
 
-	$effect(() => {
-		const id = media.id;
-		if (currentMediaID !== id) {
-			currentMediaID = id;
-			negativeOpen = false;
-			lowEvidenceOpen = false;
-		}
-		// Refresh after edits or embedding completion, including on the same media.
-		void media;
-		load();
+	watch([() => visionReady, () => refreshRevision], () => {
+		void load();
 	});
 
 	function load() {
 		feedbackError = '';
-		return request.run((signal) => fetchTagRecommendations(media.id, signal));
+		return request.run((signal) => fetchTagRecommendations(mediaId, signal));
 	}
 
 	async function feedback(tag: string, action: TagFeedbackAction) {
 		if (disabled || pending) return;
-		const id = media.id;
 		pending = true;
 		feedbackError = '';
 		try {
 			await onfeedback(tag, action);
 		} catch {
-			if (media.id === id) feedbackError = 'Could not save tag feedback. Please try again.';
+			feedbackError = 'Could not save tag feedback. Please try again.';
 		} finally {
 			pending = false;
 		}
@@ -64,23 +58,29 @@
 				<div class="min-w-0 flex-1">
 					<a
 						class="break-all hover:underline {tag.muted ? 'text-gray-500' : 'text-blue-500'}"
-						href={`/?q=${encodeURIComponent(tag.name)}`}>{tag.name} ({tag.examples})</a
+						href={`/?q=${encodeURIComponent(tag.name)}`}
 					>
+						{tag.name} ({tag.examples})
+					</a>
 				</div>
 				<button
 					class="inline-flex size-5 shrink-0 items-center justify-center rounded border border-gray-200 text-xs leading-none hover:bg-green-50 disabled:opacity-50"
 					aria-label={`Add ${tag.name}`}
 					title={`Add ${tag.name}`}
 					disabled={disabled || pending}
-					onclick={() => feedback(tag.name, 'accept')}>+</button
+					onclick={() => feedback(tag.name, 'accept')}
 				>
+					+
+				</button>
 				<button
 					class="inline-flex size-5 shrink-0 items-center justify-center rounded border border-gray-200 text-xs leading-none hover:bg-red-50 disabled:opacity-50"
 					aria-label={`Reject ${tag.name}`}
 					title={`This media is not ${tag.name}`}
 					disabled={disabled || pending}
-					onclick={() => feedback(tag.name, 'reject')}>−</button
+					onclick={() => feedback(tag.name, 'reject')}
 				>
+					−
+				</button>
 			</li>
 		{/each}
 	</ul>
@@ -120,8 +120,10 @@
 								class="rounded border border-gray-200 px-2 py-0.5 hover:bg-gray-100 disabled:opacity-50"
 								aria-label={`Undo rejection of ${tag}`}
 								disabled={disabled || pending}
-								onclick={() => feedback(tag, 'clear')}>Undo</button
+								onclick={() => feedback(tag, 'clear')}
 							>
+								Undo
+							</button>
 						</li>
 					{/each}
 				</ul>

@@ -1,0 +1,46 @@
+.git
+.github
+.agents
+.gocache
+.idea
+.vscode
+.env
+data
+media
+minio-data
+bin
+assets
+docs
+deploy
+scripts
+tools
+proto
+tmp
+**/*.log
+*.md
+Makefile
+Caddyfile.*
+docker-compose*.yml
+
+# Built frontend assets are generated inside ui-build or passed via build-context
+internal/assets/build/*
+!/internal/assets/build/.gitkeep
+
+# Integration and Go test files are unnecessary inside production image builds
+**/*_test.go
+internal/integration
+
+# Frontend tool state, local env, and tests not required for Vite production build
+web/.svelte-kit
+web/build
+web/node_modules
+web/.env*
+web/.gitignore
+web/.prettier*
+web/AGENTS.md
+web/README.md
+web/dev-start.sh
+web/eslint.config.js
+web/vitest.config.ts
+web/src/**/*.test.*
+web/src/**/*.spec.*

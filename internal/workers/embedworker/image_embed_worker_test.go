@@ -42,7 +42,7 @@ func TestVideoFramesYieldToSearch(t *testing.T) {
 	finishSearch := make(chan struct{})
 	secondFrame := make(chan struct{})
 	completed := make(chan error, 1)
-	infer := func(frames [][]byte) ([][]float32, error) {
+	infer := func(frames [][]float32) ([][]float32, error) {
 		if len(frames) != 1 {
 			return nil, fmt.Errorf("expected one frame per admission, got %d", len(frames))
 		}
@@ -67,10 +67,13 @@ func TestVideoFramesYieldToSearch(t *testing.T) {
 		} else {
 			close(secondFrame)
 		}
-		return [][]float32{{float32(frames[0][0]), 1}}, nil
+		return [][]float32{{frames[0][0], 1}}, nil
+	}
+	prepare := func(frame []byte) ([]float32, error) {
+		return []float32{float32(frame[0])}, nil
 	}
 	go func() {
-		batcher := processing.NewFrameBatcher(ctx, limiter, 2, time.Second, infer)
+		batcher := processing.NewFrameBatcher(ctx, limiter, 2, time.Second, prepare, infer)
 		vectors, err := batcher.Embed(ctx, [][]byte{{1}, {2}})
 		if err == nil && !reflect.DeepEqual(vectors, [][]float32{{1, 1}, {2, 1}}) {
 			err = fmt.Errorf("frame vectors changed: %v", vectors)
@@ -103,7 +106,9 @@ func TestVideoFrameFailureReleasesInference(t *testing.T) {
 	defer cancel()
 	limiter := processing.NewInferenceLimiter(1)
 	want := errors.New("inference failed")
-	batcher := processing.NewFrameBatcher(ctx, limiter, 2, time.Second, func([][]byte) ([][]float32, error) {
+	batcher := processing.NewFrameBatcher(ctx, limiter, 2, time.Second, func(frame []byte) ([]float32, error) {
+		return []float32{float32(frame[0])}, nil
+	}, func([][]float32) ([][]float32, error) {
 		return nil, want
 	})
 	_, err := batcher.Embed(ctx, [][]byte{{1}})
@@ -118,13 +123,18 @@ func TestVideoFrameFailureReleasesInference(t *testing.T) {
 }
 
 func TestVideoSamplingCommands(t *testing.T) {
-	timestamp := 30.0
-	args := videoFrameArgs("input.mp4", 120, 12, 224, &timestamp)
-	if slices.Index(args, "-ss") >= slices.Index(args, "-i") {
-		t.Fatal("seek must precede input")
+	t.Setenv("FFMPEG_THREADS", "2")
+	seekArgs := videoSeekArgs("input.mp4", 224, 10)
+	wantPrefix := []string{"-loglevel", "error", "-nostdin", "-threads", "2", "-ss", "10.000000", "-i", "input.mp4", "-map", "0:v:0", "-an", "-sn", "-dn", "-frames:v", "1"}
+	if !slices.Equal(seekArgs[:len(wantPrefix)], wantPrefix) {
+		t.Fatalf("single seek must cap threads and decode one frame per invocation: %v", seekArgs)
 	}
-	if args[slices.Index(args, "-frames:v")+1] != "1" {
-		t.Fatal("seek must extract one frame")
+	if strings.Contains(strings.Join(seekArgs, " "), "filter_complex") || strings.Contains(strings.Join(seekArgs, " "), "concat=") {
+		t.Fatal("seek mode must not combine multiple simultaneous decoders in filter_complex")
+	}
+	seqArgs := videoFrameArgs("input.mp4", 40, 8, 224)
+	if seqArgs[slices.Index(seqArgs, "-frames:v")+1] != "8" {
+		t.Fatal("sequential mode must request sample count frames")
 	}
 	if videoSamplingMode(59) != "sequential" || videoSamplingMode(60) != "seek" {
 		t.Fatal("unexpected strategy")
@@ -142,12 +152,13 @@ func TestExtractVideoFramesWithFFmpeg(t *testing.T) {
 		t.Fatalf("generate clip: %v: %s", err, out)
 	}
 	for _, duration := range []int{4, 60} {
-		frames, err := extractVideoFrames(ctx, src, duration, 5, 16)
+		samples := videoSampleCount(duration)
+		frames, err := extractVideoFrames(ctx, src, duration, samples, 16)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(frames) != 5 {
-			t.Fatalf("duration %d: got %d frames", duration, len(frames))
+		if len(frames) != samples {
+			t.Fatalf("duration %d: got %d/%d frames", duration, len(frames), samples)
 		}
 		for _, frame := range frames {
 			if len(frame) != 3*16*16 || frame[0] < 200 || frame[1] > 30 {

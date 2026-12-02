@@ -3,64 +3,69 @@ package integration_test
 import (
 	"bytes"
 	"context"
-	"fmt"
+	"crypto/rand"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
-
-	"github.com/testcontainers/testcontainers-go"
-	"github.com/testcontainers/testcontainers-go/wait"
+	"time"
 
 	common "era/booru/internal/integration/common"
 	"era/booru/internal/server"
-
-	"time"
+	"github.com/jackc/pgx/v5"
 )
 
-func TestExportImportCycle(t *testing.T) {
-	if os.Getenv("RUN_INTEGRATION_TESTS") == "" {
-		t.Skip("integration test; set RUN_INTEGRATION_TESTS=1 to run")
+func createTestDatabase(t *testing.T, ctx context.Context, admin *pgx.Conn, dsn string) string {
+	t.Helper()
+	name := "erabooru_export_" + strings.ToLower(rand.Text())
+	identifier := pgx.Identifier{name}.Sanitize()
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+identifier); err != nil {
+		t.Fatalf("create test database: %v", err)
 	}
-
-	ctx := context.Background()
-
-	req := testcontainers.ContainerRequest{
-		Image:        "pgvector/pgvector:pg16",
-		ExposedPorts: []string{"5432/tcp"},
-		Env: map[string]string{
-			"POSTGRES_DB":       "booru",
-			"POSTGRES_USER":     "booru",
-			"POSTGRES_PASSWORD": "booru",
-		},
-		WaitingFor: wait.ForListeningPort("5432/tcp"),
-	}
-	pgC, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: req,
-		Started:          true,
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := admin.Exec(cleanup, "DROP DATABASE "+identifier); err != nil {
+			t.Errorf("drop test database: %v", err)
+		}
 	})
-	if err != nil {
-		t.Fatalf("start postgres: %v", err)
+	if !strings.HasPrefix(dsn, "postgres://") && !strings.HasPrefix(dsn, "postgresql://") {
+		return dsn + " dbname=" + name
 	}
-	defer pgC.Terminate(ctx)
+	parsed, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatalf("parse test database URL: %v", err)
+	}
+	parsed.Path = "/" + name
+	parsed.RawPath = ""
+	params := parsed.Query()
+	params.Del("database")
+	params.Del("dbname")
+	parsed.RawQuery = params.Encode()
+	return parsed.String()
+}
 
-	// Build DSN manually
-	host, err := pgC.Host(ctx)
-	if err != nil {
-		t.Fatalf("get host: %v", err)
+func TestExportImportCycle(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("set TEST_DATABASE_DSN to an isolated pgvector server with permission to create test databases")
 	}
-	port, err := pgC.MappedPort(ctx, "5432/tcp")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, dsn)
 	if err != nil {
-		t.Fatalf("get port: %v", err)
+		t.Fatal(err)
 	}
-	dsn := fmt.Sprintf("postgres://booru:booru@%s:%s/booru?sslmode=disable", host, port.Port())
-
-	common.WaitForPostgres(t, dsn, 30*time.Second)
-	cfg := common.SetupEnv(t, dsn)
+	t.Cleanup(func() { admin.Close(context.Background()) })
+	sourceDSN := createTestDatabase(t, ctx, admin, dsn)
+	destinationDSN := createTestDatabase(t, ctx, admin, dsn)
+	cfg := common.SetupEnv(t, sourceDSN)
 
 	srv, err := server.New(ctx, cfg)
 	if err != nil {
@@ -94,21 +99,14 @@ func TestExportImportCycle(t *testing.T) {
 		t.Fatalf("export response %d", resp.StatusCode)
 	}
 	items1 := common.ParseExport(t, first)
-	t.Logf("First export has %d items", len(items1))
+	if len(items1) != 3 {
+		t.Fatalf("expected three exported media records, got %d", len(items1))
+	}
 
 	srv.Close()
 	ts.Close()
 
-	// purge db via container
-	if code, out, err := pgC.Exec(ctx, []string{
-		"psql", "-U", "booru", "-d", "booru",
-		"-c", "DROP SCHEMA public CASCADE; CREATE SCHEMA public;",
-	}); err != nil || code != 0 {
-		t.Fatalf("reset via container Exec failed (%d): %s", code, out)
-	}
-
-	time.Sleep(2 * time.Second)
-
+	cfg.PostgresDSN = destinationDSN
 	srv, err = server.New(ctx, cfg)
 	if err != nil {
 		t.Fatalf("restart server: %v", err)
@@ -121,19 +119,19 @@ func TestExportImportCycle(t *testing.T) {
 	client = ts.Client()
 	ec = common.NewClient(t, client, ts.URL)
 
-	// Now regenerate should work without River errors
+	// Repair discovers the source originals in the shared media directory.
 	resp, err = client.Post(ts.URL+"/api/admin/regenerate", "application/json", nil)
 	if err != nil {
 		t.Fatalf("regenerate request: %v", err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("regenerate response %d", resp.StatusCode)
 	}
 
-	ec.WaitForMedia(img1Hash, 10*time.Second)
-	ec.WaitForMedia(img2Hash, 10*time.Second)
-	ec.WaitForMedia(img3Hash, 10*time.Second)
+	ec.WaitForMedia(img1Hash, 30*time.Second)
+	ec.WaitForMedia(img2Hash, 30*time.Second)
+	ec.WaitForMedia(img3Hash, 30*time.Second)
 
 	resp, err = client.Post(ts.URL+"/api/admin/import-tags", "application/gzip", bytes.NewReader(first))
 	if err != nil {
@@ -143,8 +141,6 @@ func TestExportImportCycle(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("import response %d", resp.StatusCode)
 	}
-
-	time.Sleep(1 * time.Second)
 
 	resp, err = client.Get(ts.URL + "/api/admin/export-tags")
 	if err != nil {
@@ -161,6 +157,6 @@ func TestExportImportCycle(t *testing.T) {
 	sort.Slice(items2, func(i, j int) bool { return items2[i]["id"].(string) < items2[j]["id"].(string) })
 
 	if !reflect.DeepEqual(items1, items2) {
-		t.Fatalf("export/import mismatch")
+		t.Fatalf("export/import mismatch:\nfirst: %+v\nrestored: %+v", items1, items2)
 	}
 }

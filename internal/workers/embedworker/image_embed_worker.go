@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"era/booru/internal/config"
@@ -19,6 +20,7 @@ import (
 	"era/booru/internal/processing"
 	"era/booru/internal/queue"
 	"era/booru/internal/storage"
+	"era/booru/internal/workers/tagworker"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -26,16 +28,21 @@ import (
 	"github.com/riverqueue/river"
 )
 
-// ImageEmbedWorker generates vision embeddings for images.
+// ImageEmbedWorker generates vision embeddings for images and videos.
 type ImageEmbedWorker struct {
 	river.WorkerDefaults[queue.EmbedArgs]
 	Store   *storage.Store
 	DB      *pgxpool.Pool
+	Engine  *embed.Engine
 	Batcher *processing.FrameBatcher
 	Decode  processing.Limiter
+	TagSync tagworker.Notifier
 }
 
 func (w *ImageEmbedWorker) Work(ctx context.Context, job *river.Job[queue.EmbedArgs]) (retErr error) {
+	if w.Engine == nil || !w.Engine.Ready() {
+		return river.JobSnooze(5 * time.Second)
+	}
 	timings := job.Args.Timings
 	if timings.Started.IsZero() {
 		timings.Started = time.Now()
@@ -49,24 +56,11 @@ func (w *ImageEmbedWorker) Work(ctx context.Context, job *river.Job[queue.EmbedA
 	if !started {
 		return river.JobCancel(fmt.Errorf("stale embedding generation for %s", job.Args.Key))
 	}
-	defer func() {
-		if retErr != nil {
-			failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			if err := db.RecordEmbeddingError(failureCtx, w.DB, job.Args.Key, job.Args.Generation, job.Args.Space, queue.FailureStatus(job.JobRow, retErr), retErr); err != nil {
-				log.Printf("record job failure: %v", err)
-			}
-		}
-	}()
+	defer queue.RecordMediaFailure(ctx, job.JobRow, &retErr, func(ctx context.Context, status string, err error) error {
+		return db.RecordEmbeddingError(ctx, w.DB, job.Args.Key, job.Args.Generation, job.Args.Space, status, err)
+	})
 
-	// Keep application status aligned with River even when processing panics.
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			retErr = fmt.Errorf("media processing panic: %v", recovered)
-		}
-	}()
-
-	media, err := db.GetMedia(ctx, w.DB, job.Args.Key)
+	media, err := db.GetMediaEmbedTarget(ctx, w.DB, job.Args.Key)
 	if errors.Is(err, pgx.ErrNoRows) {
 		log.Printf("Media metadata missing for %s: %v", job.Args.Key, err)
 		return river.JobCancel(fmt.Errorf("media %s not found: %w", job.Args.Key, err))
@@ -76,150 +70,93 @@ func (w *ImageEmbedWorker) Work(ctx context.Context, job *river.Job[queue.EmbedA
 		return err
 	}
 
-	format := strings.ToLower(media.Format)
-
 	var vec []float32
-	var inputSize int
-	if config.SupportedVideoFormats[format] {
-		vec, inputSize, err = w.videoEmbedding(ctx, job.Args.Key, media)
+	inputSize := w.Engine.InputSpatialSize()
+	profile := w.Engine.ActiveProfile()
+	if config.IsVideoFormat(media.Format) {
+		vec, err = w.videoEmbedding(ctx, job.Args.Key, media, inputSize)
 		if err != nil {
 			log.Printf("Failed to generate video embedding: %v", err)
-			return classifyEmbeddingError(err, job.Args.Key)
+			return queue.CancelPermanentMediaError(err, "embedding", job.Args.Key)
 		}
 	} else {
-		// Ingestion already bounded and oriented this image for its preview.
-		// Embedding the derived image avoids decoding a potentially enormous
-		// original for a second time without changing the model input size.
-		data, err := os.ReadFile(w.Store.PreviewPath(job.Args.Key))
+		previewPath := w.Store.PreviewPath(job.Args.Key)
+		waitAt := time.Now()
+		release, err := w.Decode.Acquire(ctx)
 		if err != nil {
-			log.Printf("Failed to read preview: %v", err)
-			return classifyObjectError(err, job.Args.Key)
+			return err
 		}
-
 		preparedAt := time.Now()
-		inputSize = embed.InputSpatialSize()
-		raw, prepareErr := embed.PrepareImage(data, inputSize)
+		raw, prepareErr := func() ([]byte, error) {
+			defer release()
+			return embed.PrepareImageFile(previewPath, inputSize)
+		}()
+		timings.DecodeWait += preparedAt.Sub(waitAt)
 		timings.Prepare += time.Since(preparedAt)
 		if prepareErr != nil {
-			return classifyEmbeddingError(prepareErr, job.Args.Key)
+			if _, statErr := os.Stat(previewPath); statErr != nil {
+				return queue.CancelMissingObject(statErr, job.Args.Key)
+			}
+			return queue.CancelPermanentMediaError(prepareErr, "embedding", job.Args.Key)
 		}
 		vectors, inferErr := w.Batcher.Embed(ctx, [][]byte{raw})
 		if inferErr != nil {
-			return classifyEmbeddingError(inferErr, job.Args.Key)
+			return queue.CancelPermanentMediaError(inferErr, "embedding", job.Args.Key)
 		}
 		vec = vectors[0]
 	}
 
 	pgv := pgvector.NewVector(vec)
-	if err := db.CompleteEmbedding(ctx, w.DB, job.Args.Key, job.Args.Generation, job.Args.Space, pgv, embed.ActiveProfile().ForImageSize(inputSize).ID); err != nil {
+	if err := db.CompleteEmbedding(ctx, w.DB, job.Args.Key, job.Args.Generation, job.Args.Space, pgv, profile.ID); err != nil {
 		log.Printf("Failed to save embedding to database: %v", err)
 		return err
+	}
+	if w.TagSync != nil {
+		w.TagSync.NotifySync()
+		w.TagSync.NotifyPool()
 	}
 
 	return nil
 }
 
-func classifyObjectError(err error, key string) error {
-	if err == nil {
-		return nil
-	}
-	if os.IsNotExist(err) {
-		return river.JobCancel(fmt.Errorf("object %s missing: %w", key, err))
-	}
-	return err
-}
-
-func classifyEmbeddingError(err error, key string) error {
-	if err == nil {
-		return nil
-	}
-	if isFatalEmbeddingError(err) {
-		return river.JobCancel(fmt.Errorf("embedding cannot be generated for %s: %w", key, err))
-	}
-	return err
-}
-
-func isFatalEmbeddingError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	fatalSubstrings := []string{
-		"Corrupt JPEG data",
-		"no frames extracted",
-		"unexpected raw buffer length",
-		"invalid sample count",
-		"invalid vision input size",
-	}
-	for _, sub := range fatalSubstrings {
-		if strings.Contains(msg, sub) {
-			return true
-		}
-	}
-	if strings.Contains(msg, "vips thumbnail") && strings.Contains(msg, "VipsJpeg") {
-		return true
-	}
-	return false
-}
-
-func (w *ImageEmbedWorker) videoEmbedding(ctx context.Context, key string, media db.Media) ([]float32, int, error) {
-
+func (w *ImageEmbedWorker) videoEmbedding(ctx context.Context, key string, media db.Media, inputSize int) ([]float32, error) {
 	duration := 0
 	if media.Duration != nil && *media.Duration > 0 {
 		duration = int(*media.Duration)
 	}
 
 	samples := videoSampleCount(duration)
-	if samples <= 0 {
-		return nil, 0, fmt.Errorf("invalid sample count computed for video %s", key)
-	}
 
 	src := w.Store.OriginalPath(key)
 	if _, err := os.Stat(src); err != nil {
-		return nil, 0, err
+		return nil, queue.CancelMissingObject(err, key)
 	}
 
-	const maxAttempts = 3
-	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		inputSize := embed.InputSpatialSize()
-		waitAt := time.Now()
-		release, err := w.Decode.Acquire(ctx)
-		if err != nil {
-			return nil, 0, err
-		}
-		decodeWait := time.Since(waitAt)
-		decodeAt := time.Now()
-		frames, err := extractVideoFrames(ctx, src, duration, samples, inputSize)
-		release()
-		if timings := processing.Timings(ctx); timings != nil {
-			timings.DecodeWait += decodeWait
-			timings.Decode += time.Since(decodeAt)
-		}
-		if err != nil {
-			return nil, 0, err
-		}
-		if len(frames) == 0 {
-			return nil, 0, fmt.Errorf("no frames extracted for video %s", key)
-		}
-		vectors, err := w.Batcher.Embed(ctx, frames)
-		if err != nil {
-			lastErr = err
-			if newSize, ok := embed.RetargetInputSpatialSize(err, inputSize); ok {
-				log.Printf("Video embedding input resized from %d to %d for %s", inputSize, newSize, key)
-				continue
-			}
-			return nil, 0, err
-		}
-
-		avg, err := averageVectors(vectors)
-		if err != nil {
-			return nil, 0, err
-		}
-
-		return avg, inputSize, nil
+	waitAt := time.Now()
+	release, err := w.Decode.Acquire(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return nil, 0, lastErr
+	decodeAt := time.Now()
+	frames, err := func() ([][]byte, error) {
+		defer release()
+		return extractVideoFrames(ctx, src, duration, samples, inputSize)
+	}()
+	if timings := processing.Timings(ctx); timings != nil {
+		timings.DecodeWait += decodeAt.Sub(waitAt)
+		timings.Decode += time.Since(decodeAt)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(frames) == 0 {
+		return nil, processing.PermanentMedia(fmt.Errorf("no frames extracted for video %s", key))
+	}
+	vectors, err := w.Batcher.Embed(ctx, frames)
+	if err != nil {
+		return nil, err
+	}
+	return averageVectors(vectors)
 }
 
 // Long clips use sparse input-side seeks. Short/unknown clips retain a single
@@ -238,53 +175,115 @@ func samplingDenominator(duration, samples int) int {
 	return samples
 }
 
-func videoFrameArgs(src string, duration, samples, size int, seek *float64) []string {
-	args := []string{"-loglevel", "error", "-nostdin", "-threads", processing.FFmpegThreads()}
-	if seek != nil {
-		args = append(args, "-ss", strconv.FormatFloat(*seek, 'f', 6, 64))
-	}
-	// Automatic selection prefers resolution and can pick a larger secondary
-	// track that has no frames at the requested timestamps.
-	args = append(args, "-i", src, "-map", "0:v:0", "-an", "-sn", "-dn", "-filter_threads", "1")
-	vf := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(%d-iw)/2:(%d-ih)/2:color=black", size, size, size, size, size, size)
-	count := samples
-	if seek != nil {
-		count = 1
-	} else {
-		vf = fmt.Sprintf("fps=%d/%d,", samples, samplingDenominator(duration, samples)) + vf
-	}
-	return append(args, "-vf", vf, "-frames:v", strconv.Itoa(count), "-pix_fmt", "rgb24", "-threads", processing.FFmpegThreads(), "-f", "rawvideo", "pipe:1")
+func letterboxFilter(size int) string {
+	return fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(%d-iw)/2:(%d-ih)/2:color=black", size, size, size, size, size, size)
 }
+
+func videoFrameArgs(src string, duration, samples, size int) []string {
+	threads := processing.FFmpegThreads()
+	vf := fmt.Sprintf("fps=%d/%d,%s", samples, samplingDenominator(duration, samples), letterboxFilter(size))
+	return []string{"-loglevel", "error", "-nostdin", "-threads", threads,
+		"-i", src, "-map", "0:v:0", "-an", "-sn", "-dn", "-filter_threads", "1",
+		"-vf", vf, "-frames:v", strconv.Itoa(samples), "-pix_fmt", "rgb24", "-threads", threads, "-f", "rawvideo", "pipe:1"}
+}
+
+func videoSeekArgs(src string, size int, seek float64) []string {
+	threads := processing.FFmpegThreads()
+	vf := letterboxFilter(size) + ",setsar=1"
+	return []string{"-loglevel", "error", "-nostdin", "-threads", threads,
+		"-ss", strconv.FormatFloat(seek, 'f', 6, 64), "-i", src,
+		"-map", "0:v:0", "-an", "-sn", "-dn", "-frames:v", "1", "-filter_threads", "1",
+		"-vf", vf, "-pix_fmt", "rgb24", "-threads", threads, "-f", "rawvideo", "pipe:1"}
+}
+
+func runFFmpegRaw(ctx context.Context, args []string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
+	if err != nil {
+		text := strings.TrimSpace(stderr.String())
+		wrapped := fmt.Errorf("ffmpeg frame extraction: %w: %s", err, text)
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && processing.IsPermanentFFmpegStderr(text) {
+			return nil, processing.PermanentMedia(wrapped)
+		}
+		return nil, wrapped
+	}
+	return output, nil
+}
+
+const seekSeekWorkers = 2
 
 func extractVideoFrames(ctx context.Context, src string, duration, samples, size int) ([][]byte, error) {
 	if samples < 1 || size < 1 {
-		return nil, fmt.Errorf("invalid video sampling dimensions")
+		return nil, processing.PermanentMedia(fmt.Errorf("invalid video sampling dimensions"))
 	}
-	frames := make([][]byte, 0, samples)
-	calls := 1
+	frameBytes := 3 * size * size
 	if videoSamplingMode(duration) == "seek" {
-		calls = samples
+		seekCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		slots := make([][]byte, samples)
+		errs := make([]error, samples)
+		jobs := make(chan int, samples)
+		for i := range samples {
+			jobs <- i
+		}
+		close(jobs)
+
+		workers := min(samples, seekSeekWorkers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					if seekCtx.Err() != nil {
+						return
+					}
+					seek := (float64(i) + 0.5) * float64(duration) / float64(samples)
+					output, err := runFFmpegRaw(seekCtx, videoSeekArgs(src, size, seek))
+					if err != nil {
+						errs[i] = err
+						cancel()
+						return
+					}
+					if len(output) == 0 {
+						continue
+					}
+					if len(output) != frameBytes {
+						errs[i] = processing.PermanentMedia(fmt.Errorf("unexpected raw buffer length %d", len(output)))
+						cancel()
+						return
+					}
+					slots[i] = output
+				}
+			}()
+		}
+		wg.Wait()
+
+		frames := make([][]byte, 0, samples)
+		for i := range samples {
+			if errs[i] != nil {
+				return nil, errs[i]
+			}
+			if len(slots[i]) > 0 {
+				frames = append(frames, slots[i])
+			}
+		}
+		return frames, nil
 	}
-	for i := 0; i < calls; i++ {
-		var seek *float64
-		if calls > 1 {
-			timestamp := (float64(i) + 0.5) * float64(duration) / float64(samples)
-			seek = &timestamp
-		}
-		cmd := exec.CommandContext(ctx, "ffmpeg", videoFrameArgs(src, duration, samples, size, seek)...)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		output, err := cmd.Output()
-		if err != nil {
-			return nil, fmt.Errorf("ffmpeg frame extraction: %w: %s", err, strings.TrimSpace(stderr.String()))
-		}
-		frameBytes := 3 * size * size
-		if len(output)%frameBytes != 0 {
-			return nil, fmt.Errorf("unexpected raw buffer length %d", len(output))
-		}
-		for offset := 0; offset < len(output); offset += frameBytes {
-			frames = append(frames, output[offset:offset+frameBytes])
-		}
+	output, err := runFFmpegRaw(ctx, videoFrameArgs(src, duration, samples, size))
+	if err != nil {
+		return nil, err
+	}
+	if len(output)%frameBytes != 0 {
+		return nil, processing.PermanentMedia(fmt.Errorf("unexpected raw buffer length %d", len(output)))
+	}
+	frames := make([][]byte, 0, len(output)/frameBytes)
+	for offset := 0; offset < len(output); offset += frameBytes {
+		frames = append(frames, output[offset:offset+frameBytes])
 	}
 	return frames, nil
 }
@@ -304,11 +303,11 @@ func videoSampleCount(durationSeconds int) int {
 
 func averageVectors(vectors [][]float32) ([]float32, error) {
 	if len(vectors) == 0 {
-		return nil, fmt.Errorf("no vectors to average")
+		return nil, processing.PermanentMedia(fmt.Errorf("no vectors to average"))
 	}
 	dim := len(vectors[0])
 	if dim == 0 {
-		return nil, fmt.Errorf("vector dimension is zero")
+		return nil, processing.PermanentMedia(fmt.Errorf("vector dimension is zero"))
 	}
 	avg := make([]float32, dim)
 	for i, vec := range vectors {

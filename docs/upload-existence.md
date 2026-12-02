@@ -24,8 +24,8 @@ same bytes again does not restart processing. Deleted media returns 404 even if
 background file cleanup has not finished. The check is advisory: uploads still
 perform transactional duplicate detection if another client uploads concurrently.
 
-The file watcher hashes the same in-memory bytes it will upload, checks this
-endpoint, and returns its normal duplicate result on 200. Duplicate progress,
-automatic tags and date rules continue to work. Missing files follow the regular
-upload or local GPU import path. Files that failed local preprocessing before
-uploading will be missing and therefore retried on the next folder upload.
+External upload clients (such as companion folder watchers) can hash the exact
+bytes they are about to upload, check this endpoint first, and skip decoding or
+transfer on `200`. Missing records (`404`) follow the regular `POST /api/media`
+upload or `POST /api/media/import` path, so files that failed client-side
+preprocessing before uploading remain missing and can be retried on a later run.

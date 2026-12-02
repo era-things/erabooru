@@ -10,8 +10,13 @@ import (
 )
 
 // TextEmbedding converts a text query into an L2-normalised embedding vector.
-func TextEmbedding(text string) ([]float32, error) {
-	if textSess == nil || textTokenizer == nil {
+func (e *Engine) TextEmbedding(text string) ([]float32, error) {
+	if !e.Ready() {
+		return nil, ErrInitializing
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.textSess == nil || e.textTokenizer == nil {
 		return nil, fmt.Errorf("text embedding model not loaded")
 	}
 
@@ -20,7 +25,7 @@ func TextEmbedding(text string) ([]float32, error) {
 		return nil, fmt.Errorf("text query is empty")
 	}
 
-	encoding, err := textTokenizer.EncodeSingle(trimmed)
+	encoding, err := e.textTokenizer.EncodeSingle(trimmed)
 	if err != nil {
 		return nil, fmt.Errorf("tokenize text: %w", err)
 	}
@@ -38,8 +43,8 @@ func TextEmbedding(text string) ([]float32, error) {
 	}
 
 	targetLen := len(ids)
-	if textSequenceLength > 0 {
-		targetLen = textSequenceLength
+	if e.textSequenceLength > 0 {
+		targetLen = e.textSequenceLength
 	}
 
 	ids64 := make([]int64, targetLen)
@@ -52,9 +57,6 @@ func TextEmbedding(text string) ([]float32, error) {
 			} else {
 				mask64[i] = 1
 			}
-		} else {
-			ids64[i] = 0
-			mask64[i] = 0
 		}
 	}
 
@@ -68,8 +70,8 @@ func TextEmbedding(text string) ([]float32, error) {
 	var positionTensor *ort.Tensor[int64]
 	var tokenTypeTensor *ort.Tensor[int64]
 
-	inputs := make([]ort.Value, len(textInputNames))
-	for i, name := range textInputNames {
+	inputs := make([]ort.Value, len(e.textInputNames))
+	for i, name := range e.textInputNames {
 		switch name {
 		case "input_ids":
 			inputs[i] = idsTensor
@@ -111,7 +113,7 @@ func TextEmbedding(text string) ([]float32, error) {
 	}
 
 	outputs := []ort.Value{nil}
-	if err := textSess.Run(inputs, outputs); err != nil {
+	if err := e.textSess.Run(inputs, outputs); err != nil {
 		return nil, fmt.Errorf("failed to run text model: %w", err)
 	}
 
@@ -124,19 +126,15 @@ func TextEmbedding(text string) ([]float32, error) {
 	data := out.GetData()
 	shape := out.GetShape()
 
-	var vec []float32
-	switch len(shape) {
-	case 2:
-		dim := int(shape[1])
-		if len(data) != dim {
-			return nil, fmt.Errorf("embedding data length mismatch: got %d, expected %d", len(data), dim)
-		}
-		vec = make([]float32, dim)
-		copy(vec, data)
-	default:
+	if len(shape) != 2 {
 		return nil, fmt.Errorf("unsupported embedding rank %d", len(shape))
 	}
-
+	dim := int(shape[1])
+	if len(data) != dim {
+		return nil, fmt.Errorf("embedding data length mismatch: got %d, expected %d", len(data), dim)
+	}
+	vec := make([]float32, dim)
+	copy(vec, data)
 	l2(vec)
 	return vec, nil
 }

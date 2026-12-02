@@ -76,4 +76,16 @@ describe('component requests', () => {
 		expect(request.current).toBeUndefined();
 		expect(publish).not.toHaveBeenCalled();
 	});
+
+	it('can preserve the previous result while loading a replacement request', async () => {
+		const request = createRequest<string>();
+		await request.run(async () => 'first');
+		const next = deferred<string>();
+		const pending = request.run(() => next.promise, undefined, { preserveCurrent: true });
+		expect(request.loading).toBe(true);
+		expect(request.current).toBe('first');
+		next.resolve('second');
+		await pending;
+		expect(request.current).toBe('second');
+	});
 });

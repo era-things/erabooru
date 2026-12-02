@@ -4,7 +4,6 @@ import (
 	"context"
 	"era/booru/internal/processing"
 	"errors"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -31,14 +30,23 @@ func NewClient(ctx context.Context, pool *pgxpool.Pool, workers *river.Workers, 
 	if _, err := migrator.Migrate(ctx, rivermigrate.DirectionUp, nil); err != nil {
 		return nil, err
 	}
+	if _, err := pool.Exec(ctx, `CREATE INDEX IF NOT EXISTS river_job_active_media_key_idx
+		ON river_job (kind, (args->>'key'))
+		WHERE state IN ('available', 'pending', 'running', 'retryable', 'scheduled');
+		-- The tag runner now reads the fit revisions directly. Retire only the
+		-- old periodic trigger jobs, leaving the durable work and job history intact.
+		UPDATE river_job SET state = 'cancelled', finalized_at = now()
+		WHERE kind = 'fit_tag_classifiers'
+		  AND state IN ('available', 'pending', 'running', 'retryable', 'scheduled')`); err != nil {
+		return nil, err
+	}
 	return river.NewClient(riverpgxv5.New(pool), (&river.Config{
 		Queues: map[string]river.QueueConfig{
 			"process":     {MaxWorkers: ingestConcurrency},
 			"embed":       {MaxWorkers: embedConcurrency},
 			"maintenance": {MaxWorkers: 1},
 		},
-		Workers:      workers,
-		PeriodicJobs: []*river.PeriodicJob{river.NewPeriodicJob(river.PeriodicInterval(10*time.Second), func() (river.JobArgs, *river.InsertOpts) { return FitTagsArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true})},
+		Workers: workers,
 	}).WithDefaults())
 }
 
@@ -48,34 +56,7 @@ func Enqueue(ctx context.Context, c *river.Client[pgx.Tx], args river.JobArgs) e
 }
 
 func EnqueueTx(ctx context.Context, c *river.Client[pgx.Tx], tx pgx.Tx, args river.JobArgs) error {
-	opts := &river.InsertOpts{}
-
-	var (
-		queueName   string
-		priority    int
-		setPriority bool
-	)
-
-	switch args.(type) {
-	case RebuildTagStatisticsArgs:
-		queueName = "maintenance"
-	case ProcessArgs, CleanupArgs:
-		queueName = "process" // Goes to media worker
-	case EmbedArgs:
-		queueName = "embed" // Goes to image embed worker
-		priority = 2        // lower priority than search embeddings
-		setPriority = true
-	default:
-		queueName = "" // Default queue
-	}
-
-	if queueName != "" {
-		opts.Queue = queueName
-	}
-	if setPriority {
-		opts.Priority = priority
-	}
-
+	opts := insertOverrides(args)
 	var err error
 	if tx == nil {
 		_, err = c.Insert(ctx, args, opts)
@@ -85,15 +66,38 @@ func EnqueueTx(ctx context.Context, c *river.Client[pgx.Tx], tx pgx.Tx, args riv
 	return err
 }
 
-type FitTagsArgs struct{}
+func EnqueueManyTx(ctx context.Context, c *river.Client[pgx.Tx], tx pgx.Tx, args []river.JobArgs) error {
+	if len(args) == 0 {
+		return nil
+	}
+	params := make([]river.InsertManyParams, 0, len(args))
+	for _, job := range args {
+		params = append(params, river.InsertManyParams{Args: job, InsertOpts: insertOverrides(job)})
+	}
+	_, err := c.InsertManyTx(ctx, tx, params)
+	return err
+}
 
-func (FitTagsArgs) Kind() string { return "fit_tag_classifiers" }
-func (FitTagsArgs) InsertOpts() river.InsertOpts {
+func insertOverrides(args river.JobArgs) *river.InsertOpts {
+	switch args.(type) {
+	case ProcessArgs, CleanupArgs:
+		return &river.InsertOpts{Queue: "process"}
+	case EmbedArgs:
+		return &river.InsertOpts{Queue: "embed", Priority: 2}
+	}
+	return nil
+}
+
+type RepairMediaArgs struct{}
+
+func (RepairMediaArgs) Kind() string { return "repair_media" }
+func (RepairMediaArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: "maintenance", MaxAttempts: 3, UniqueOpts: river.UniqueOpts{ByState: activeUniqueStates}}
 }
 
 type RebuildTagStatisticsArgs struct {
-	LegacyProfile string `json:"legacy_profile,omitempty"`
+	LegacyProfile    string `json:"legacy_profile,omitempty"`
+	LegacyDimensions int    `json:"legacy_dimensions,omitempty"`
 }
 
 func (RebuildTagStatisticsArgs) Kind() string { return "rebuild_tag_statistics" }

@@ -11,71 +11,139 @@ on:
       - 'deploy/quickstart.sh'
       - '.gitignore'
       - '.env.example'
-      - 'Makefile'
-      - '.dockerignore'
       - 'LICENSE'
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
+      - '*.md'
+      - 'docker-compose*.yml'
+      - 'deploy/quickstart.sh'
+      - '.gitignore'
+      - '.env.example'
+      - 'LICENSE'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
-  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ${{ github.repository_owner }}/erabooru
 
 jobs:
-  docker:
+  frontend:
     runs-on: ubuntu-latest
-
-    env:
-      REGISTRY: ghcr.io
-      IMAGE_PREFIX: ${{ github.repository_owner }}/erabooru
-
-    outputs:
-      short-sha: ${{ steps.sha.outputs.short-sha }}
-
     steps:
-    - name: Set SHORT_SHA output
-      id: sha
-      run: echo "short-sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
 
-    - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: web/package-lock.json
 
-    - uses: actions/setup-go@v5
-      with:
-        go-version: 'stable' 
-        cache: true
+      - name: Lint, check, test, and build UI
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run lint
+          npm run check
+          npm run test
+          npm run build
 
-    - uses: actions/setup-node@v4
-      with:
-        node-version: 20
-        cache: npm
-        cache-dependency-path: web/package-lock.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-build
+          path: web/build
+          if-no-files-found: error
+          retention-days: 1
 
-    - name: Front-end check
-      run: |
-        cd web
-        npm ci
-        npm run check
-        npm run build
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
-    - uses: docker/setup-qemu-action@v3
-    - uses: docker/setup-buildx-action@v3
-    - uses: docker/login-action@v3
-      if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-      with:
-        registry: ${{ env.REGISTRY }}
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Read Go version from Dockerfile
+        id: go-version
+        run: |
+          version="$(sed -n 's/^ARG GO_VERSION=//p' Dockerfile.prod)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-    - name: Build + push API
-      uses: docker/build-push-action@v6
-      with:
-        context: .
-        file: ./Dockerfile.prod
-        target: cpu
-        platforms: linux/amd64,linux/arm64
-        push: ${{ github.event_name != 'pull_request' }}
-        tags: |
-          ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-api:${{ steps.sha.outputs.short-sha }}
-          ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-api:${{ github.ref == 'refs/heads/main' && 'latest' || 'edge' }}
-        cache-from: |
-          type=gha,scope=api
-          type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-api:latest
-        cache-to: type=gha,mode=max,scope=api
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.go-version.outputs.version }}
+          cache: true
+
+      - name: Go checks and database integration tests
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          go vet ./cmd/... ./internal/...
+          make integration-test POWERSHELL=pwsh
+
+  docker-build:
+    needs: [frontend, backend]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-build
+          path: web/build
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build AMD64 CPU image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.prod
+          target: cpu
+          platforms: linux/amd64
+          build-contexts: |
+            ui-assets=./web/build
+          tags: erabooru-ci:cpu
+          load: true
+          cache-from: type=gha,scope=api-amd64
+          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,ignore-error=true,scope=api-amd64' || '' }}
+
+      - name: Smoke test CPU image
+        run: bash scripts/smoke-image.sh erabooru-ci:cpu
+
+      - name: Vet with embeddings enabled
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.prod
+          target: cpu-vet
+          platforms: linux/amd64
+          outputs: type=cacheonly
+          cache-from: type=gha,scope=api-amd64
+
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish checked AMD64 CPU image
+        if: github.event_name == 'push'
+        run: |
+          image="${REGISTRY}/${IMAGE_PREFIX}-api"
+          docker tag erabooru-ci:cpu "${image}:${GITHUB_SHA::7}"
+          docker tag erabooru-ci:cpu "${image}:latest"
+          docker push "${image}:${GITHUB_SHA::7}"
+          docker push "${image}:latest"

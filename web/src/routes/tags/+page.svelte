@@ -1,62 +1,78 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import TabNav from '$lib/components/TabNav.svelte';
-	import { fetchTags, fetchTagReview, sendTagFeedback } from '$lib/api';
-	import type { TagFeedbackAction } from '$lib/api';
-	import type { TagCount, MediaItem } from '$lib/types/media';
-	import type { TagReviewResponse } from '$lib/api';
-	import { createRequest } from '$lib/utils/request.svelte';
-	import { mediaBorderClass } from '$lib/utils/media_utils';
-	import { createScrollSnapshot } from '$lib/utils/scrollSnapshot';
+	import TabNav from '#lib/components/TabNav.svelte';
+	import { fetchTags, fetchTagReview, MEDIA_BATCH_SIZE, sendTagFeedbackBatch } from '#lib/api.ts';
+	import type { TagFeedbackAction } from '#lib/api.ts';
+	import type { TagCount, MediaItem } from '#lib/types/media.ts';
+	import type { TagReviewResponse } from '#lib/api.ts';
+	import { createCursorFeed } from '#lib/utils/cursorFeed.svelte.ts';
+	import { mediaBorderClass } from '#lib/utils/media_utils.ts';
+	import { createScrollSnapshot } from '#lib/utils/scrollSnapshot.ts';
 
 	const disabledTags = new Set(['tagme']);
 
 	let tags: TagCount[] = $state([]);
+	let tagFilter = $state('');
+	const visibleTags = $derived.by(() => {
+		const filter = tagFilter.trim().toLowerCase();
+		return filter ? tags.filter((tag) => tag.name.toLowerCase().includes(filter)) : tags;
+	});
 	let active = $state('');
 	let representatives: MediaItem[] = $state([]);
-	let media: MediaItem[] = $state([]);
-	let selected: string[] = $state([]);
-	let nextCursor = $state('');
-	const request = createRequest<TagReviewResponse>();
-	const loading = $derived(request.loading);
+	const selected = new SvelteSet<string>();
+	const feed = createCursorFeed<MediaItem, TagReviewResponse>((data) => ({
+		items: data.media,
+		nextCursor: data.next_cursor
+	}));
+	const media = $derived(feed.items);
+	const nextCursor = $derived(feed.nextCursor);
+	const loading = $derived(feed.loading);
 	let saving = $state(false);
 	let feedbackError = $state('');
-	const error = $derived(
-		feedbackError || (request.error ? 'Could not load media. Try again.' : '')
-	);
+	const error = $derived(feedbackError || (feed.error ? 'Could not load media. Try again.' : ''));
 	let tagsError = $state('');
 	let notice = $state('');
 
 	export const snapshot = createScrollSnapshot(
-		() =>
-			$state.snapshot({
+		() => ({
+			...$state.snapshot({
 				tags,
 				active,
 				representatives,
 				media,
-				selected,
 				nextCursor,
 				notice,
 				feedbackError
 			}),
+			selected: [...selected]
+		}),
 		(saved) => {
+			if (saving) return false;
 			const tag = page.url.searchParams.get('tag') ?? '';
 			if (saved.active !== (disabledTags.has(tag) ? '' : tag)) return false;
-			request.cancel();
-			({ tags, active, representatives, media, selected, nextCursor, notice, feedbackError } =
-				saved);
+			({ tags, active, representatives, notice, feedbackError } = saved);
+			selected.clear();
+			for (const id of saved.selected) selected.add(id);
+			feed.restore(saved.media, saved.nextCursor);
 			return true;
 		}
 	);
 
-	onMount(async () => {
-		try {
-			tags = await fetchTags();
-		} catch {
-			tagsError = 'Could not load tags. Reload the page to try again.';
-		}
+	onMount(() => {
+		const controller = new AbortController();
+		void fetchTags(controller.signal)
+			.then((loaded) => {
+				if (!controller.signal.aborted) tags = loaded;
+			})
+			.catch(() => {
+				if (!controller.signal.aborted) {
+					tagsError = 'Could not load tags. Reload the page to try again.';
+				}
+			});
+		return () => controller.abort();
 	});
 	$effect(() => {
 		const tag = page.url.searchParams.get('tag') ?? '';
@@ -71,9 +87,9 @@
 	function selectTag(tag: string) {
 		if (saving || disabledTags.has(tag)) return;
 		if (tag === active) return load(tag);
-		const url = new URL(page.url);
+		const url = new URL(page.url.href);
 		url.searchParams.set('tag', tag);
-		return goto(url, { noScroll: true, keepFocus: true });
+		return goto(url, { reset: false });
 	}
 
 	function load(tag: string, more = false) {
@@ -81,64 +97,72 @@
 		active = tag;
 		feedbackError = '';
 		if (!more) {
-			media = [];
 			representatives = [];
-			selected = [];
-			nextCursor = '';
+			selected.clear();
 			notice = '';
 		}
 		if (!tag) {
-			request.cancel();
+			feed.reset();
 			return;
 		}
-		return request.run(
-			(signal) => fetchTagReview(tag, more ? nextCursor : '', signal),
-			(data) => {
-				if (!more) representatives = data.representatives;
-				const existing = new Set(media.map((item) => item.id));
-				media = more
-					? [...media, ...data.media.filter((item) => !existing.has(item.id))]
-					: data.media;
-				nextCursor = data.next_cursor;
+		return feed.load((cursor, signal) => fetchTagReview(tag, cursor, signal), {
+			append: more,
+			onSuccess: (data, append) => {
+				if (!append) representatives = data.representatives;
 			}
-		);
+		});
 	}
 
 	function toggle(id: string) {
-		selected = selected.includes(id) ? selected.filter((value) => value !== id) : [...selected, id];
+		if (selected.has(id)) selected.delete(id);
+		else selected.add(id);
 	}
 
-	async function apply(action: TagFeedbackAction) {
-		if (saving || loading || !selected.length) return;
+	async function apply(action: Exclude<TagFeedbackAction, 'clear'>) {
+		if (saving || loading || !selected.size) return;
 		saving = true;
 		feedbackError = '';
-		request.clearError();
+		feed.clearError();
 		notice = '';
 		const ids = [...selected];
-		const succeeded = new Set<string>();
-		// Bound concurrent requests while retaining failed selections for retry.
-		for (let i = 0; i < ids.length; i += 5) {
-			await Promise.all(
-				ids.slice(i, i + 5).map(async (id) => {
-					try {
-						await sendTagFeedback(id, active, action);
-						succeeded.add(id);
-					} catch {
-						/* Keep this item selected for retry. */
+		const tagName = active;
+		const succeeded = new SvelteSet<string>();
+		const missing = new SvelteSet<string>();
+		let countChange = 0;
+		try {
+			for (let i = 0; i < ids.length; i += MEDIA_BATCH_SIZE) {
+				const results = await sendTagFeedbackBatch(
+					ids.slice(i, i + MEDIA_BATCH_SIZE),
+					tagName,
+					action
+				);
+				for (const result of results) {
+					if (result.found) {
+						succeeded.add(result.id);
+						countChange += Number(result.tag_added) - Number(result.tag_removed);
+					} else {
+						missing.add(result.id);
 					}
-				})
-			);
+				}
+			}
+		} catch {
+			// Selections without a confirmed outcome remain available for retry.
+		} finally {
+			feed.filterItems((item) => !succeeded.has(item.id) && !missing.has(item.id));
+			for (const id of succeeded) selected.delete(id);
+			for (const id of missing) selected.delete(id);
+			if (countChange) {
+				tags = tags.map((tag) =>
+					tag.name === tagName ? { ...tag, count: Math.max(0, tag.count + countChange) } : tag
+				);
+			}
+			const saved = `${succeeded.size} ${succeeded.size === 1 ? 'file' : 'files'} ${action === 'accept' ? 'tagged' : 'rejected'}.`;
+			notice = missing.size ? `${saved} ${missing.size} no longer available.` : saved;
+			if (selected.size)
+				feedbackError =
+					'Some changes could not be saved. Those files are still selected; try again.';
+			saving = false;
 		}
-		media = media.filter((item) => !succeeded.has(item.id));
-		selected = selected.filter((id) => !succeeded.has(id));
-		if (action === 'accept')
-			tags = tags.map((tag) =>
-				tag.name === active ? { ...tag, count: tag.count + succeeded.size } : tag
-			);
-		notice = `${succeeded.size} ${succeeded.size === 1 ? 'file' : 'files'} ${action === 'accept' ? 'tagged' : 'rejected'}.`;
-		if (selected.length)
-			feedbackError = 'Some changes could not be saved. Those files are still selected; try again.';
-		saving = false;
 	}
 </script>
 
@@ -146,10 +170,17 @@
 
 <div class="flex flex-col gap-6 p-4 md:flex-row md:items-start">
 	<aside class="w-full shrink-0 md:sticky md:top-4 md:w-64" aria-label="Tags">
-		<p class="mb-3 text-sm text-gray-500">Click a row to review its tag.</p>
+		<p class="mb-2 text-sm text-gray-500">Click a row to review its tag.</p>
+		<input
+			type="search"
+			bind:value={tagFilter}
+			placeholder="Filter tags…"
+			aria-label="Filter tags"
+			class="mb-3 w-full rounded border px-2 py-1 text-sm"
+		/>
 		{#if tagsError}<p role="alert" class="text-red-600">{tagsError}</p>{/if}
-		<ul class="max-h-72 overflow-y-auto md:max-h-[calc(100vh-8rem)]">
-			{#each tags as tag, index (tag.name)}
+		<ul class="max-h-72 overflow-y-auto md:max-h-[calc(100vh-11rem)]">
+			{#each visibleTags as tag, index (tag.name)}
 				{@const disabled = disabledTags.has(tag.name)}
 				<li
 					class="relative flex items-center justify-between gap-3 rounded px-3 py-2"
@@ -169,8 +200,9 @@
 					<a
 						href={`/?q=${encodeURIComponent(tag.name)}`}
 						class="pointer-events-auto relative text-blue-500 visited:text-blue-500 hover:underline"
-						>{tag.name}</a
 					>
+						{tag.name}
+					</a>
 					<span class="pointer-events-none text-sm text-gray-500">{tag.count}</span>
 				</li>
 			{/each}
@@ -211,50 +243,62 @@
 				>
 					<h2 class="font-medium">Suggested media</h2>
 					<div class="ml-auto flex flex-wrap items-center justify-end gap-3">
-						<span class="text-sm whitespace-nowrap">{selected.length} selected</span>
+						<span class="text-sm whitespace-nowrap">{selected.size} selected</span>
 						<button
 							class="rounded bg-blue-600 px-3 py-1.5 text-sm text-white disabled:opacity-40"
-							disabled={!selected.length || saving || loading}
-							onclick={() => apply('accept')}>Add tag</button
+							disabled={!selected.size || saving || loading}
+							onclick={() => apply('accept')}
 						>
+							Add tag
+						</button>
 						<button
 							class="rounded border border-gray-300 px-3 py-1.5 text-sm disabled:opacity-40"
-							disabled={!selected.length || saving || loading}
-							onclick={() => apply('reject')}>Reject</button
+							disabled={!selected.size || saving || loading}
+							onclick={() => apply('reject')}
 						>
+							Reject
+						</button>
 						<button
 							class="text-sm text-blue-500 disabled:opacity-40"
 							disabled={!media.length || saving || loading}
-							onclick={() => (selected = media.map((item) => item.id))}>Select all</button
+							onclick={() => {
+								for (const item of media) selected.add(item.id);
+							}}
 						>
+							Select all
+						</button>
 						<button
 							class="text-sm text-gray-500 disabled:opacity-40"
-							disabled={!selected.length || saving}
-							onclick={() => (selected = [])}>Clear</button
+							disabled={!selected.size || saving}
+							onclick={() => selected.clear()}
 						>
+							Clear
+						</button>
 						{#if saving}<span class="text-sm text-gray-500">Saving…</span>{/if}
 					</div>
 				</div>
 				{#if notice}<p role="status" class="mb-3 text-sm">{notice}</p>{/if}
 				{#if error}
 					<p role="alert" class="mb-3 text-red-600">{error}</p>
-					{#if !selected.length}<button
+					{#if !selected.size}<button
 							class="mb-3 text-blue-500"
 							disabled={loading || saving}
-							onclick={() => load(active)}>Try again</button
-						>{/if}
+							onclick={() => load(active)}
+						>
+							Try again
+						</button>{/if}
 				{/if}
 				<div class="grid grid-cols-2 gap-3 lg:grid-cols-4 xl:grid-cols-5">
 					{#each media as item (item.id)}
 						<div
 							class="relative overflow-hidden rounded border-2"
-							class:border-blue-500={selected.includes(item.id)}
-							class:border-transparent={!selected.includes(item.id)}
+							class:border-blue-500={selected.has(item.id)}
+							class:border-transparent={!selected.has(item.id)}
 						>
 							<button
 								class="block w-full bg-gray-100 focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-inset"
 								aria-label={`Select ${item.original_name}`}
-								aria-pressed={selected.includes(item.id)}
+								aria-pressed={selected.has(item.id)}
 								disabled={saving}
 								onclick={() => toggle(item.id)}
 							>
@@ -266,14 +310,18 @@
 								/>
 								<span
 									class="absolute top-2 left-2 flex h-6 w-6 items-center justify-center rounded border border-gray-400 bg-white text-blue-600"
-									aria-hidden="true">{selected.includes(item.id) ? '✓' : ''}</span
+									aria-hidden="true"
 								>
+									{selected.has(item.id) ? '✓' : ''}
+								</span>
 							</button>
 							<a
 								href={`/media/${item.id}`}
 								class="block truncate px-2 py-1 text-xs text-blue-500 hover:underline"
-								title={item.original_name}>View file</a
+								title={item.original_name}
 							>
+								View file
+							</a>
 						</div>
 					{/each}
 				</div>
@@ -284,8 +332,10 @@
 				{#if nextCursor}<button
 						class="mt-4 rounded border border-gray-300 px-4 py-2 disabled:opacity-40"
 						disabled={loading || saving}
-						onclick={() => load(active, true)}>Load more</button
-					>{/if}
+						onclick={() => load(active, true)}
+					>
+						Load more
+					</button>{/if}
 			</section>
 		{/if}
 	</main>

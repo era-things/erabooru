@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"era/booru/internal/config"
+	"era/booru/internal/tagmodel"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pgvector "github.com/pgvector/pgvector-go"
 )
@@ -27,6 +28,49 @@ func tagTestPool(t *testing.T) *pgxpool.Pool {
 	}
 	t.Cleanup(pool.Close)
 	return pool
+}
+
+func TestLegacyProfileRebuildLockOrder(t *testing.T) {
+	pool := tagTestPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var wasDirty bool
+	if err := pool.QueryRow(ctx, "SELECT pool_dirty FROM tag_statistics_state").Scan(&wasDirty); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "UPDATE tag_statistics_state SET pool_dirty=false"); err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Exec(context.WithoutCancel(ctx), "UPDATE tag_statistics_state SET pool_dirty=$1", wasDirty)
+	writer, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback(context.WithoutCancel(ctx))
+	if err := LockMediaTx(ctx, writer, "legacy-rebuild-test"); err != nil {
+		t.Fatal(err)
+	}
+
+	id := time.Now().UnixNano()
+	rebuild := make(chan error, 1)
+	go func() { rebuild <- BeginClassifierRebuild(ctx, pool, id, fmt.Sprintf("legacy-test-%d", id), 768) }()
+	for {
+		var waiting bool
+		err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_locks
+WHERE locktype='advisory' AND classid=0 AND objid=$1::oid AND NOT granted)`, legacyProfileLock).Scan(&waiting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	writerErr := markClassifierPoolDirtyTx(ctx, writer)
+	_ = writer.Rollback(context.WithoutCancel(ctx))
+	if rebuildErr := <-rebuild; writerErr != nil || rebuildErr != nil {
+		t.Fatalf("concurrent writer: %v, classifier rebuild: %v", writerErr, rebuildErr)
+	}
 }
 
 func tagTestVector(x, y float32) pgvector.Vector {
@@ -93,6 +137,9 @@ func TestTagStatisticsLifecycle(t *testing.T) {
 		t.Helper()
 		var pc, nc int64
 		var pos, neg *pgvector.Vector
+		if _, err := SyncDirtyTagStatistics(ctx, pool); err != nil {
+			t.Fatal(err)
+		}
 		err := pool.QueryRow(ctx, `SELECT positive_count,negative_count,positive_sum,negative_sum FROM tag_statistics s JOIN tag t ON t.id=s.tag_id WHERE t.name=$1`, tag).Scan(&pc, &nc, &pos, &neg)
 		if err != nil {
 			t.Fatal(err)
@@ -147,6 +194,9 @@ func TestTagStatisticsLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(2, 0, []float32{1, 1}, nil)
+	if _, err := SyncDirtyTagStatistics(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
 	result, err := RecommendTags(ctx, pool, b)
 	if err != nil {
 		t.Fatal(err)
@@ -159,7 +209,7 @@ func TestTagStatisticsLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = withTagStatisticsTx(ctx, tx, b, func() error {
+	err = withDirtyMediaTagsTx(ctx, tx, b, func() error {
 		_, err := tx.Exec(ctx, `DELETE FROM media_tag WHERE media_id=$1`, b)
 		if err != nil {
 			return err
@@ -220,6 +270,9 @@ func TestTagStatisticsLifecycle(t *testing.T) {
 	}
 	check(0, 1, nil, []float32{1, 0})
 	var count int
+	if _, err := SyncDirtyTagStatistics(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM tag_statistics s JOIN tag t ON t.id=s.tag_id WHERE t.name='tagme'`).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("tagme was learned: count=%d err=%v", count, err)
 	}
@@ -260,6 +313,9 @@ func TestTagRecommendationEvidenceGroups(t *testing.T) {
 		}
 		last = id
 	}
+	if _, err := SyncDirtyTagStatistics(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
 	before, err := RecommendTags(ctx, pool, target)
 	if err != nil {
 		t.Fatal(err)
@@ -275,7 +331,7 @@ func TestTagRecommendationEvidenceGroups(t *testing.T) {
 	for range 9 {
 		tagTestMedia(t, pool, "evidence-contrast", &opposite)
 	}
-	if err := BeginClassifierRebuild(ctx, pool, time.Now().UnixNano(), ""); err != nil {
+	if err := BeginClassifierRebuild(ctx, pool, time.Now().UnixNano(), "", 0); err != nil {
 		t.Fatal(err)
 	}
 	for {
@@ -286,6 +342,9 @@ func TestTagRecommendationEvidenceGroups(t *testing.T) {
 		if !worked {
 			break
 		}
+	}
+	if _, err := SyncDirtyTagStatistics(ctx, pool); err != nil {
+		t.Fatal(err)
 	}
 	after, err := RecommendTags(ctx, pool, target)
 	if err != nil {
@@ -305,6 +364,9 @@ func TestTagRecommendationEvidenceGroups(t *testing.T) {
 	if err := SetTagFeedback(ctx, pool, target, tags[0], "accept"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := SyncDirtyTagStatistics(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
 	filtered, err := RecommendTags(ctx, pool, target)
 	if err != nil {
 		t.Fatal(err)
@@ -316,6 +378,9 @@ func TestTagRecommendationEvidenceGroups(t *testing.T) {
 		if tag.Name == tags[0] || tag.Name == "tagme" {
 			t.Fatalf("applied or excluded tag recommended: %s", tag.Name)
 		}
+	}
+	if _, err := SyncDirtyTagStatistics(ctx, pool); err != nil {
+		t.Fatal(err)
 	}
 	weak, err := RecommendTags(ctx, pool, unrelated)
 	if err != nil {
@@ -346,6 +411,9 @@ func TestTagRecommendationsAndNegativeFeedback(t *testing.T) {
 	}
 	score := func(id string) float64 {
 		t.Helper()
+		if _, err := SyncDirtyTagStatistics(ctx, pool); err != nil {
+			t.Fatal(err)
+		}
 		result, err := RecommendTags(ctx, pool, id)
 		if err != nil {
 			t.Fatal(err)
@@ -383,7 +451,8 @@ func TestTagRecommendationsAndNegativeFeedback(t *testing.T) {
 	if math.Abs(score(c)-before) > 1e-6 {
 		t.Fatal("acceptance did not remove negative contribution")
 	}
-	// Rebuild must wait for in-flight source edits, then include their committed state.
+	// Rebuilds must not block in-flight writes, and edits committed after a
+	// rebuild remain marked dirty so SyncDirtyTagStatistics reconciles them.
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -392,7 +461,7 @@ func TestTagRecommendationsAndNegativeFeedback(t *testing.T) {
 	if err := LockMediaTx(ctx, tx, c); err != nil {
 		t.Fatal(err)
 	}
-	err = withTagStatisticsTx(ctx, tx, c, func() error {
+	err = withDirtyMediaTagsTx(ctx, tx, c, func() error {
 		_, err := tx.Exec(ctx, `INSERT INTO media_negative_tag SELECT $1,id FROM tag WHERE name=$2`, c, tag)
 		return err
 	})
@@ -405,17 +474,200 @@ func TestTagRecommendationsAndNegativeFeedback(t *testing.T) {
 	go func() { done <- RebuildTagStatistics(rebuildCtx, pool) }()
 	select {
 	case err := <-done:
-		t.Fatalf("rebuild bypassed pending edit: %v", err)
-	case <-time.After(100 * time.Millisecond):
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("rebuild blocked on pending interactive write")
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err != nil {
+	var pc, nc int
+	if _, err := SyncDirtyTagStatistics(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	var pc, nc int
 	if err := pool.QueryRow(ctx, `SELECT positive_count,negative_count FROM tag_statistics s JOIN tag t ON t.id=s.tag_id WHERE t.name=$1`, tag).Scan(&pc, &nc); err != nil || pc != 2 || nc != 1 {
 		t.Fatalf("rebuild lost edit: positives=%d negatives=%d err=%v", pc, nc, err)
+	}
+}
+
+func TestDirtyTagStatisticsQueueSafetyAndClassifierClear(t *testing.T) {
+	pool := tagTestPool(t)
+	ctx := context.Background()
+	v := tagTestVector(1, 0)
+	ids := make([]string, tagmodel.MinimumPositives)
+	for i := range ids {
+		ids[i] = tagTestMedia(t, pool, fmt.Sprintf("dirty-clear-%d", i), &v)
+	}
+	tag := fmt.Sprintf("clear-classifier-%d", time.Now().UnixNano())
+	t.Cleanup(func() { pool.Exec(ctx, `DELETE FROM tag WHERE name=$1`, tag) })
+	for _, id := range ids {
+		if err := SetMediaTags(ctx, pool, id, []string{tag}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := SyncDirtyTagStatistics(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	var rev, proc int64
+	if err := pool.QueryRow(ctx, `SELECT revision,processed FROM tag_classifier c JOIN tag t ON t.id=c.tag_id WHERE t.name=$1 AND c.space_id=$2 AND c.profile='test-profile'`, tag, DefaultEmbeddingSpace).Scan(&rev, &proc); err != nil {
+		t.Fatalf("expected classifier row once eligible: %v", err)
+	}
+	if proc >= rev {
+		t.Fatalf("expected classifier pending fit: revision=%d processed=%d", rev, proc)
+	}
+
+	// Simulate an already-trained classifier, then drop positives below MinimumPositives.
+	if _, err := pool.Exec(ctx, `UPDATE tag_classifier SET processed=revision, model_version=$3, due_at=now() WHERE tag_id=(SELECT id FROM tag WHERE name=$1) AND space_id=$2 AND profile='test-profile'`, tag, DefaultEmbeddingSpace, tagmodel.Version); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetMediaTags(ctx, pool, ids[0], nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SyncDirtyTagStatistics(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	var mv int
+	if err := pool.QueryRow(ctx, `SELECT revision,processed,model_version FROM tag_classifier c JOIN tag t ON t.id=c.tag_id WHERE t.name=$1 AND c.space_id=$2 AND c.profile='test-profile'`, tag, DefaultEmbeddingSpace).Scan(&rev, &proc, &mv); err != nil {
+		t.Fatal(err)
+	}
+	if proc != rev || mv != 0 {
+		t.Fatalf("dropped classifier should be cleared and non-blocking: rev=%d proc=%d mv=%d", rev, proc, mv)
+	}
+	// A subsequent SyncDirtyTagStatistics should find nothing dirty and return 0.
+	n, err := SyncDirtyTagStatistics(ctx, pool)
+	if err != nil || n != 0 {
+		t.Fatalf("expected empty dirty queue, got n=%d err=%v", n, err)
+	}
+}
+
+func TestDirtyTagStatisticsSkipsAnOutdatedSnapshot(t *testing.T) {
+	pool := tagTestPool(t)
+	ctx := context.Background()
+	value := tagTestVector(1, 0)
+	id := tagTestMedia(t, pool, "dirty-snapshot", &value)
+	tag := fmt.Sprintf("dirty-snapshot-%d", time.Now().UnixNano())
+	t.Cleanup(func() { pool.Exec(ctx, `DELETE FROM tag WHERE name=$1`, tag) })
+	if err := SetMediaTags(ctx, pool, id, []string{tag}); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, tagStatisticsWorkerLock); err != nil {
+		t.Fatal(err)
+	}
+	if err := computeDirtyTagBatch(ctx, tx, dirtyTagBatchSize); err != nil {
+		t.Fatal(err)
+	}
+	var captured bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+ SELECT FROM pending_tag_statistics p JOIN tag t ON t.id=p.tag_id WHERE t.name=$1
+)`, tag).Scan(&captured); err != nil || !captured {
+		t.Fatalf("snapshot did not capture the tag: captured=%v err=%v", captured, err)
+	}
+
+	editCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := SetTagFeedback(editCtx, pool, id, tag, "reject"); err != nil {
+		t.Fatalf("edit could not commit during statistics sync: %v", err)
+	}
+	if _, err := publishDirtyTagBatch(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	var stillDirty, published bool
+	if err := tx.QueryRow(ctx, `SELECT
+ EXISTS (SELECT FROM dirty_tag_statistics d WHERE d.tag_id=t.id AND d.revision=2),
+ EXISTS (SELECT FROM tag_statistics s WHERE s.tag_id=t.id)
+FROM tag t WHERE t.name=$1`, tag).Scan(&stillDirty, &published); err != nil || !stillDirty || published {
+		t.Fatalf("stale snapshot: stillDirty=%v published=%v err=%v", stillDirty, published, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := SyncDirtyTagStatistics(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	var positive, negative int64
+	if err := pool.QueryRow(ctx, `SELECT positive_count, negative_count FROM tag_statistics s
+JOIN tag t ON t.id=s.tag_id WHERE t.name=$1`, tag).Scan(&positive, &negative); err != nil || positive != 0 || negative != 1 {
+		t.Fatalf("latest snapshot: positive=%d negative=%d err=%v", positive, negative, err)
+	}
+}
+
+func TestDirtyTagStatisticsRefitsWhenExamplesChangeWithEqualSums(t *testing.T) {
+	pool := tagTestPool(t)
+	ctx := context.Background()
+	tag := fmt.Sprintf("equal-sums-%d", time.Now().UnixNano())
+	t.Cleanup(func() { pool.Exec(ctx, `DELETE FROM tag WHERE name=$1`, tag) })
+	tagMedia := func(id string, names []string) {
+		t.Helper()
+		if err := SetMediaTags(ctx, pool, id, names); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Two opposite pairs cancel exactly even though they are different examples.
+	x, oppositeX := tagTestVector(1, 0), tagTestVector(-1, 0)
+	y, oppositeY := tagTestVector(0, 1), tagTestVector(0, -1)
+	var oldPair, newPair []string
+	for _, v := range []pgvector.Vector{x, oppositeX} {
+		id := tagTestMedia(t, pool, "old-pair", &v)
+		tagMedia(id, []string{tag})
+		oldPair = append(oldPair, id)
+	}
+	for _, v := range []pgvector.Vector{y, oppositeY} {
+		newPair = append(newPair, tagTestMedia(t, pool, "new-pair", &v))
+	}
+	// The small component fits in halfvec on its own, but not when added to a large sum.
+	smallX := tagTestVector(0.0003, 1)
+	existing := tagTestMedia(t, pool, "small-x", &smallX)
+	tagMedia(existing, []string{tag})
+	for range tagmodel.MinimumPositives - 3 {
+		tagMedia(tagTestMedia(t, pool, "unchanged", &x), []string{tag})
+	}
+	state := func() (int64, string) {
+		t.Helper()
+		if _, err := SyncDirtyTagStatistics(ctx, pool); err != nil {
+			t.Fatal(err)
+		}
+		var revision int64
+		var sum string
+		var exact bool
+		if err := pool.QueryRow(ctx, `SELECT c.revision, s.positive_sum::text, s.positive_sum=(
+ SELECT sum(e.value::vector(768)) FROM media_tag p JOIN media_embedding e USING (media_id)
+ WHERE p.tag_id=t.id AND e.space_id=s.space_id AND e.profile=s.profile AND e.status='ready'
+)
+FROM tag t JOIN tag_statistics s ON s.tag_id=t.id JOIN tag_classifier c USING (tag_id, space_id, profile)
+WHERE t.name=$1`, tag).Scan(&revision, &sum, &exact); err != nil || !exact {
+			t.Fatalf("unexpected centroid: exact=%v err=%v", exact, err)
+		}
+		return revision, sum
+	}
+	before, beforeSum := state()
+	for _, id := range oldPair {
+		tagMedia(id, nil)
+	}
+	for _, id := range newPair {
+		tagMedia(id, []string{tag})
+	}
+	after, afterSum := state()
+	if beforeSum != afterSum || after != before+1 {
+		t.Fatalf("equal centroids should still trigger a refit: sameSum=%v revision=%d->%d", beforeSum == afterSum, before, after)
+	}
+
+	tagMedia(existing, []string{tag})
+	if err := SetTagFeedback(ctx, pool, existing, tag, "accept"); err != nil {
+		t.Fatal(err)
+	}
+	var dirty bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (
+ SELECT FROM dirty_tag_statistics d JOIN tag t ON t.id=d.tag_id WHERE t.name=$1
+)`, tag).Scan(&dirty); err != nil || dirty {
+		t.Fatalf("unchanged examples queued work: dirty=%v err=%v", dirty, err)
 	}
 }

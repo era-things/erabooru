@@ -42,7 +42,7 @@ func TestTagLearningEndpoints(t *testing.T) {
 		if i == 2 {
 			v[0], v[1] = 0.6, 0.8
 		}
-		id, err := newGeneration()
+		id, err := db.NewMediaGeneration()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -83,16 +83,20 @@ func TestTagLearningEndpoints(t *testing.T) {
 	if err := db.SetMediaTags(ctx, pool, ids[0], []string{tag}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.SyncDirtyTagStatistics(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	tagRunner := tagworker.NewRunner(pool, tagworker.WithSyncDelay(50*time.Millisecond))
 	workers := river.NewWorkers()
-	river.AddWorker(workers, &tagworker.FitWorker{DB: pool})
-	river.AddWorker(workers, &tagworker.RebuildWorker{DB: pool})
+	river.AddWorker(workers, &tagworker.RebuildWorker{DB: pool, Runner: tagRunner})
 	client, err := queue.NewClient(ctx, pool, workers, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r := gin.New()
-	RegisterTagLearningRoutes(r, pool, client)
-	r.GET("/api/tags/review", tagReviewHandler(pool, func() string { return profile }))
+	RegisterTagLearningRoutes(r, pool, client, tagRunner, nil, nil)
+	r.GET("/api/media/ingestion", mediaIngestionHandler(pool))
+	r.GET("/api/tags/review", tagReviewHandler(pool, search.NewVectorStore(), func() []string { return []string{"new-preview-profile", profile} }))
 	request := func(method, path, body string, want int) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -105,6 +109,14 @@ func TestTagLearningEndpoints(t *testing.T) {
 		return res
 	}
 	path := "/api/media/" + ids[1]
+	progress := request(http.MethodGet, "/api/media/ingestion?id="+ids[1], "", http.StatusOK)
+	var state struct {
+		Media []mediaIngestionResponse `json:"media"`
+	}
+	if err := json.Unmarshal(progress.Body.Bytes(), &state); err != nil || len(state.Media) != 1 ||
+		state.Media[0].Status != "ready" || state.Media[0].Width != 10 || state.Media[0].URL != "/files/previews/"+ids[1]+"?g=generation" {
+		t.Fatalf("ready upload progress: %s %v", progress.Body.String(), err)
+	}
 	request(http.MethodGet, "/api/tags/review?tag="+tag+"&cursor=invalid!", "", http.StatusBadRequest)
 	recommendations := func() db.TagRecommendations {
 		t.Helper()
@@ -216,6 +228,9 @@ func TestTagLearningEndpoints(t *testing.T) {
 	if err := deleteTx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.SyncDirtyTagStatistics(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
 	review(2, 0)
 	request(http.MethodGet, "/api/media/not-an-id/tag-recommendations", "", http.StatusBadRequest)
 	request(http.MethodGet, "/api/media/00000000000000000000000000000000/tag-recommendations", "", http.StatusNotFound)
@@ -228,6 +243,12 @@ func TestTagLearningEndpoints(t *testing.T) {
 		t.Fatalf("duplicate rebuild jobs: %d, err=%v", jobs, err)
 	}
 	request(http.MethodGet, "/api/settings/tag-statistics", "", http.StatusOK)
+	runnerCtx, cancelRunner := context.WithCancel(ctx)
+	tagRunner.Start(runnerCtx)
+	defer func() {
+		cancelRunner()
+		tagRunner.Wait()
+	}()
 	if err := client.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -246,6 +267,67 @@ func TestTagLearningEndpoints(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("rebuild did not complete: %s", res.Body.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	request(http.MethodPost, "/api/media/"+ids[0]+"/tag-feedback", fmt.Sprintf(`{"tag":%q,"action":"reject"}`, tag), http.StatusNoContent)
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		var positive, negative int64
+		if err := pool.QueryRow(ctx, `SELECT positive_count, negative_count FROM tag_statistics s
+JOIN tag t ON t.id=s.tag_id WHERE t.name=$1 AND s.profile=$2`, tag, profile).Scan(&positive, &negative); err != nil {
+			t.Fatal(err)
+		}
+		if positive == 1 && negative == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("periodic sync did not apply feedback: positive=%d negative=%d", positive, negative)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	missing, err := db.NewMediaGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"ids":[%q,%q,%q,%q],"tag":%q,"action":"accept"}`, strings.ToUpper(ids[0]), ids[0], ids[1], missing, tag)
+	for i := range 2 {
+		res := request(http.MethodPost, "/api/tags/feedback", body, http.StatusOK)
+		var batch struct {
+			Results []db.TagFeedbackResult `json:"results"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &batch); err != nil {
+			t.Fatal(err)
+		}
+		results := make(map[string]db.TagFeedbackResult)
+		for _, result := range batch.Results {
+			results[result.ID] = result
+		}
+		if len(batch.Results) != 3 || results[ids[0]] != (db.TagFeedbackResult{ID: ids[0], Found: true, TagAdded: i == 0}) ||
+			results[ids[1]] != (db.TagFeedbackResult{ID: ids[1], Found: true}) || results[missing] != (db.TagFeedbackResult{ID: missing}) {
+			t.Fatalf("unexpected batch feedback result: %s", res.Body.String())
+		}
+	}
+	request(http.MethodPost, "/api/tags/feedback", `{"ids":["invalid"],"tag":"test","action":"accept"}`, http.StatusBadRequest)
+	res := request(http.MethodGet, "/api/media/"+ids[0]+"/tag-recommendations", "", http.StatusOK)
+	var accepted db.TagRecommendations
+	if err := json.Unmarshal(res.Body.Bytes(), &accepted); err != nil || len(accepted.Negative) != 0 {
+		t.Fatalf("accept did not clear rejection: %s, %v", res.Body.String(), err)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		var positive, negative int64
+		if err := pool.QueryRow(ctx, `SELECT positive_count, negative_count FROM tag_statistics s
+JOIN tag t ON t.id=s.tag_id WHERE t.name=$1 AND s.profile=$2`, tag, profile).Scan(&positive, &negative); err != nil {
+			t.Fatal(err)
+		}
+		if positive == 2 && negative == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("periodic sync did not apply batch feedback: positive=%d negative=%d", positive, negative)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

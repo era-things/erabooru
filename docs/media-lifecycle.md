@@ -28,15 +28,38 @@ publication holds that lock.
 Repair ignores staging files. Worker completions and errors also check the media
 generation and reject changes to terminal states.
 
-Schema version 3 upgrades version 2 in place, adding retry states and deletion
-markers. No database reset is needed for this upgrade. Interrupted processes can
+`internal/db/schema.sql` defines schema version 14. Databases on version 6
+(`main`), 12, or 13 upgrade on startup. Interrupted processes can
 leave application status behind River's final job state; the repair action
 recovers rows once no active River job remains.
 
+`POST /api/admin/regenerate` returns `202 Accepted` and a River job ID. Use
+`GET /api/admin/regenerate/:job` or Settings to follow the scan. A completed
+scan reports how many ingestion, embedding, and cleanup jobs it queued.
+Those jobs run independently after the scan.
+
+The media volume stores originals and previews in two-character shards of the
+content ID. Stop older app instances before upgrading a shared volume.
+Startup moves flat-layout files into their shards and resumes
+after a partial migration. If the same ID exists in both layouts with
+different bytes, startup reports both paths and preserves both copies.
+To roll back to an older release that expects a flat layout, stop all app
+instances and back up the volume before moving each shard's files back to its
+`originals` or `previews` directory. Resolve any duplicate paths before
+restarting the older release.
+
+`/health` reports HTTP liveness. `/ready` returns 204 once PostgreSQL and any
+enabled embedding model are ready, and 503 while they are unavailable.
+
 ## Verification
 
-`go test ./...` runs unit tests. Set `TEST_DATABASE_DSN` to an isolated PostgreSQL
-database with pgvector to enable API and database lifecycle regressions. These
+`go test ./cmd/... ./internal/...` runs unit tests. `make integration-test` starts a disposable
+pgvector PostgreSQL container with Docker, runs the Go suite, and stops the
+container. The suite needs FFmpeg and ffprobe on `PATH`. On systems with
+PowerShell 7, use `make integration-test POWERSHELL=pwsh`.
+To use an existing test server, set `TEST_DATABASE_DSN` to an isolated PostgreSQL
+database with pgvector and run `go test -count=1 -p 1 ./...`. The export/import
+test needs permission to create two temporary databases on that server. These
 cover retry exhaustion, pending detail responses, terminal-state guards, failed
 cleanup, repair, re-upload, and stale cleanup jobs. The media import regression
 also needs ffmpeg. Frontend polling tests run with `npm run test` in `web`.

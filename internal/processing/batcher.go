@@ -16,7 +16,7 @@ type frameResult struct {
 
 type frameRequest struct {
 	ctx    context.Context
-	frame  []byte
+	tensor []float32
 	result chan frameResult
 }
 
@@ -24,13 +24,15 @@ type frameRequest struct {
 // Only the bounded in-memory preparation window is transient; River owns retries.
 type FrameBatcher struct {
 	ctx      context.Context
+	prepare  func([]byte) ([]float32, error)
 	requests chan frameRequest
 	done     chan struct{}
 }
 
-func NewFrameBatcher(ctx context.Context, limiter *InferenceLimiter, maximum int, target time.Duration, infer func([][]byte) ([][]float32, error)) *FrameBatcher {
+func NewFrameBatcher(ctx context.Context, limiter *InferenceLimiter, maximum int, target time.Duration, prepare func([]byte) ([]float32, error), infer func([][]float32) ([][]float32, error)) *FrameBatcher {
 	maximum = max(1, maximum)
-	b := &FrameBatcher{ctx: ctx, requests: make(chan frameRequest, maximum), done: make(chan struct{})}
+	queueCap := max(16, maximum*4)
+	b := &FrameBatcher{ctx: ctx, prepare: prepare, requests: make(chan frameRequest, queueCap), done: make(chan struct{})}
 	go func() {
 		defer close(b.done)
 		b.run(limiter, maximum, target, infer)
@@ -45,9 +47,19 @@ func (b *FrameBatcher) Embed(ctx context.Context, frames [][]byte) ([][]float32,
 	defer cancel()
 	results := make([]chan frameResult, len(frames))
 	for i, frame := range frames {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := b.ctx.Err(); err != nil {
+			return nil, err
+		}
+		tensor, err := b.prepare(frame)
+		if err != nil {
+			return nil, err
+		}
 		results[i] = make(chan frameResult, 1)
 		select {
-		case b.requests <- frameRequest{ctx, frame, results[i]}:
+		case b.requests <- frameRequest{ctx, tensor, results[i]}:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-b.ctx.Done():
@@ -82,7 +94,7 @@ func (b *FrameBatcher) Embed(ctx context.Context, frames [][]byte) ([][]float32,
 	return vectors, nil
 }
 
-func (b *FrameBatcher) run(limiter *InferenceLimiter, maximum int, target time.Duration, infer func([][]byte) ([][]float32, error)) {
+func (b *FrameBatcher) run(limiter *InferenceLimiter, maximum int, target time.Duration, infer func([][]float32) ([][]float32, error)) {
 	var batchID uint64
 	limit := 1 // Learn batch cost without starting with a large uninterruptible call.
 	for {
@@ -103,34 +115,47 @@ func (b *FrameBatcher) run(limiter *InferenceLimiter, maximum int, target time.D
 				break collect
 			case <-b.ctx.Done():
 				timer.Stop()
+				for _, request := range batch {
+					request.result <- frameResult{err: b.ctx.Err()}
+				}
 				return
 			}
 		}
 		timer.Stop()
+		batch = liveFrameRequests(batch)
+		if len(batch) == 0 {
+			continue
+		}
 		started := time.Now()
 		release, err := limiter.Acquire(b.ctx, BackgroundInference)
 		if err != nil {
+			for _, request := range batch {
+				request.result <- frameResult{err: err}
+			}
 			return
 		}
 		wait := time.Since(started)
-		// Requests may have been cancelled while waiting behind searches.
-		live := batch[:0]
-		for _, request := range batch {
-			if request.ctx.Err() == nil {
-				live = append(live, request)
+		// Drain any additional frames that arrived while waiting behind searches or prior batches.
+	topup:
+		for len(batch) < limit {
+			select {
+			case next := <-b.requests:
+				batch = append(batch, next)
+			default:
+				break topup
 			}
 		}
-		batch = live
+		batch = liveFrameRequests(batch)
 		if len(batch) == 0 {
 			release()
 			continue
 		}
-		frames := make([][]byte, len(batch))
+		tensors := make([][]float32, len(batch))
 		for i := range batch {
-			frames[i] = batch[i].frame
+			tensors[i] = batch[i].tensor
 		}
 		started = time.Now()
-		vectors, err := infer(frames)
+		vectors, err := infer(tensors)
 		elapsed := time.Since(started)
 		release()
 		if err == nil && len(vectors) != len(batch) {
@@ -146,8 +171,18 @@ func (b *FrameBatcher) run(limiter *InferenceLimiter, maximum int, target time.D
 		}
 		if elapsed > target {
 			limit = max(1, len(batch)/2)
-		} else if err == nil && len(batch) == limit && elapsed < target/2 {
+		} else if err == nil && len(batch) == limit && elapsed < (target*3)/4 {
 			limit = min(maximum, limit+1)
 		}
 	}
+}
+
+func liveFrameRequests(batch []frameRequest) []frameRequest {
+	live := batch[:0]
+	for _, request := range batch {
+		if request.ctx.Err() == nil {
+			live = append(live, request)
+		}
+	}
+	return live
 }

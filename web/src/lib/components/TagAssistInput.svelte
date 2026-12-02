@@ -1,6 +1,7 @@
 <script lang="ts">
-	import { fetchTagSuggestions } from '$lib/api';
-	import type { TagCount } from '$lib/types/media';
+	import { fetchTagSuggestions } from '#lib/api.ts';
+	import type { TagCount } from '#lib/types/media.ts';
+	import { createRequest } from '#lib/utils/request.svelte.ts';
 
 	let {
 		value = $bindable(''),
@@ -12,7 +13,7 @@
 		name,
 		autofocus = false,
 		oncommit
-	} = $props<{
+	}: {
 		value: string;
 		placeholder?: string;
 		disabled?: boolean;
@@ -22,24 +23,22 @@
 		name?: string;
 		autofocus?: boolean;
 		oncommit?: (event: { value: string; nativeEvent: KeyboardEvent }) => void;
-	}>();
+	} = $props();
 
-	const fallbackId = `tag-assist-${Math.random().toString(36).slice(2, 10)}`;
+	const fallbackId = $props.id();
 	const resolvedId = $derived(id ?? fallbackId);
 
 	let inputRef: HTMLInputElement | null = $state(null);
-	let suggestions = $state<TagCount[]>([]);
+	const request = createRequest<TagCount[]>();
+	const suggestions = $derived(request.error ? [] : (request.current ?? []));
 	let highlighted = $state(-1);
-	let focused = $state(false);
-	let lastTerm = $state('');
-	let tokenStart = $state(0);
-	let tokenEnd = $state(0);
-	let hasMinusPrefix = $state(false);
-	let requestToken = $state(0);
-
+	let lastTerm = '';
+	let contextValue = '';
+	let tokenStart = 0;
+	let tokenEnd = 0;
+	let hasMinusPrefix = false;
 	function clearSuggestions() {
-		requestToken += 1;
-		suggestions = [];
+		request.cancel();
 		highlighted = -1;
 		lastTerm = '';
 	}
@@ -60,43 +59,31 @@
 		return { start, end, hasMinus, typedBeforeCursor };
 	}
 
-	async function loadSuggestions(term: string) {
-		const currentRequest = requestToken + 1;
-		requestToken = currentRequest;
-		try {
-			const results = await fetchTagSuggestions(term);
-			if (currentRequest !== requestToken) {
-				return;
-			}
-			suggestions = results;
-			highlighted = results.length > 0 ? 0 : -1;
-		} catch (err) {
-			if (currentRequest === requestToken) {
-				clearSuggestions();
-			}
-			console.error('tag suggestion fetch failed', err);
-		}
-	}
-
-	function updateContext(cursor?: number) {
-		if (!focused || disabled) {
-			return;
-		}
-		const activeCursor =
-			cursor ?? (inputRef ? (inputRef.selectionStart ?? inputRef.value.length) : value.length);
-		const { start, end, hasMinus, typedBeforeCursor } = parseToken(value, activeCursor);
+	function updateContext(event: Event) {
+		if (disabled || (event instanceof InputEvent && event.isComposing)) return;
+		const input = event.currentTarget as HTMLInputElement;
+		const text = input.value;
+		contextValue = text;
+		const { start, end, hasMinus, typedBeforeCursor } = parseToken(
+			text,
+			input.selectionStart ?? text.length
+		);
 		tokenStart = start;
 		tokenEnd = end;
 		hasMinusPrefix = hasMinus;
-		if (typedBeforeCursor.trim() === '') {
+		const term = typedBeforeCursor.trim();
+		if (term === lastTerm && !request.error) return;
+		if (!term) {
 			clearSuggestions();
 			return;
 		}
-		if (typedBeforeCursor === lastTerm) {
-			return;
-		}
-		lastTerm = typedBeforeCursor;
-		loadSuggestions(typedBeforeCursor);
+		lastTerm = term;
+		highlighted = -1;
+		void request.run(
+			(signal) => fetchTagSuggestions(term, signal),
+			(results) => (highlighted = results.length > 0 ? 0 : -1),
+			{ preserveCurrent: true }
+		);
 	}
 
 	function applySuggestion(suggestion: TagCount) {
@@ -104,30 +91,20 @@
 		const prefix = value.slice(0, tokenStart);
 		const suffix = value.slice(tokenEnd);
 		const replacement = `${hasMinusPrefix ? '-' : ''}${suggestion.name}`;
-		value = `${prefix}${replacement}${suffix}`;
+		contextValue = `${prefix}${replacement}${suffix}`;
+		value = contextValue;
 		const newCursor = prefix.length + replacement.length;
 		requestAnimationFrame(() => {
-			inputRef?.setSelectionRange(newCursor, newCursor);
+			if (inputRef && document.activeElement === inputRef) {
+				inputRef.setSelectionRange(newCursor, newCursor);
+			}
 		});
-		tokenStart = prefix.length;
-		tokenEnd = prefix.length + replacement.length;
 		clearSuggestions();
 	}
 
-	function handleInput(event: Event) {
-		const target = event.currentTarget as HTMLInputElement;
-		updateContext(target.selectionStart ?? undefined);
-	}
-
-	function handleFocus(event: FocusEvent) {
-		focused = true;
-		const target = event.currentTarget as HTMLInputElement;
-		updateContext(target.selectionStart ?? undefined);
-	}
-
-	function handleBlur() {
-		focused = false;
-		clearSuggestions();
+	function handleKeyup(event: KeyboardEvent) {
+		if (event.isComposing || event.keyCode === 229) return;
+		if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) updateContext(event);
 	}
 
 	function moveHighlight(delta: number) {
@@ -137,6 +114,7 @@
 	}
 
 	function handleKeydown(event: KeyboardEvent) {
+		if (event.isComposing || event.keyCode === 229) return;
 		if (event.key === 'Tab' && suggestions.length) {
 			event.preventDefault();
 			moveHighlight(event.shiftKey ? -1 : 1);
@@ -161,19 +139,21 @@
 			}
 			// Second priority: trigger commit callback if provided
 			if (oncommit) {
+				event.preventDefault();
 				oncommit({ value, nativeEvent: event });
 			}
 			// Don't prevent default if no commit handler - let form submit naturally
 			return;
 		}
-		if (event.key === 'Escape' && suggestions.length) {
+		if (event.key === 'Escape' && (suggestions.length || request.loading)) {
 			event.preventDefault();
 			clearSuggestions();
 		}
 	}
 
 	$effect(() => {
-		if (disabled) {
+		if (disabled || value !== contextValue) {
+			contextValue = value;
 			clearSuggestions();
 		}
 	});
@@ -194,10 +174,12 @@
 		aria-autocomplete="list"
 		aria-expanded={suggestions.length > 0}
 		aria-activedescendant={highlighted >= 0 ? `${resolvedId}-option-${highlighted}` : undefined}
-		oninput={handleInput}
-		onfocus={handleFocus}
-		onblur={handleBlur}
+		oninput={updateContext}
+		onfocus={updateContext}
+		onclick={updateContext}
+		onblur={clearSuggestions}
 		onkeydown={handleKeydown}
+		onkeyup={handleKeyup}
 		{...autofocus ? { autofocus: true } : {}}
 	/>
 	{#if suggestions.length}

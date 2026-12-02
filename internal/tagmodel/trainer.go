@@ -2,19 +2,18 @@
 package tagmodel
 
 import (
-	"bufio"
 	"context"
-	"encoding/binary"
 	"errors"
-	"io"
 	"math"
-	"os"
+	"math/rand/v2"
+	"slices"
 
+	"gonum.org/v1/gonum/floats"
+	"gonum.org/v1/gonum/mat"
 	"gonum.org/v1/gonum/optimize"
 )
 
 const (
-	Dimensions       = 768
 	MinimumPositives = 10
 	WeakLimit        = 256
 	Version          = 1
@@ -32,33 +31,27 @@ const (
 	Unlabeled
 )
 
-type example struct {
-	x      [Dimensions]float32
-	source Source
-}
-
-// Dataset keeps ordinary collections in memory. Larger confirmed sets spill to
-// a private sequential file so all confirmed feedback still enters every fit.
+// Dataset retains all explicit rejections and weak contrast examples along with a
+// bounded reservoir sample of positives in one contiguous row-major matrix.
 type Dataset struct {
-	rows        []example
-	file        *os.File
-	cleanupPath string
-	writer      *bufio.Writer
-	record      [1 + 4*Dimensions]byte
-	Counts      [3]int
+	dims    int
+	data    []float64
+	sources []Source
+	posIdx  []int
+	rng     *rand.Rand
+	Counts  [3]int
 }
 
-func (d *Dataset) Close() {
-	if d.file != nil {
-		d.file.Close()
-		if d.cleanupPath != "" {
-			os.Remove(d.cleanupPath)
-		}
-	}
+// Dimensions returns the embedding width observed across added examples.
+func (d *Dataset) Dimensions() int {
+	return d.dims
 }
 
 func (d *Dataset) Add(x []float32, source Source) error {
-	if len(x) != Dimensions {
+	if len(x) == 0 || source > Unlabeled {
+		return nil
+	}
+	if d.dims != 0 && len(x) != d.dims {
 		return nil
 	}
 	var norm float64
@@ -68,92 +61,47 @@ func (d *Dataset) Add(x []float32, source Source) error {
 	if norm == 0 || math.IsNaN(norm) || math.IsInf(norm, 0) {
 		return nil
 	}
-	row := example{source: source}
-	scale := 1 / math.Sqrt(norm)
-	for i, v := range x {
-		row.x[i] = float32(float64(v) * scale)
+	if d.dims == 0 {
+		d.dims = len(x)
 	}
-	if len(d.rows) == memoryRows && d.file == nil {
-		f, err := os.CreateTemp("", "erabooru-tag-fit-*")
-		if err != nil {
-			return err
+	scale := 1 / math.Sqrt(norm)
+	if source == Positive && len(d.posIdx) >= memoryRows {
+		if d.rng == nil {
+			d.rng = rand.New(rand.NewPCG(1, 1))
 		}
-		d.file = f
-		// Unix unlinks an open file immediately, including on process death.
-		// On Windows Close removes it after closing the handle.
-		if err := os.Remove(f.Name()); err != nil {
-			d.cleanupPath = f.Name()
-		}
-		d.writer = bufio.NewWriterSize(f, 128*1024)
-		for i := range d.rows {
-			if err := d.write(&d.rows[i]); err != nil {
-				return err
+		if slot := d.rng.IntN(d.Counts[Positive] + 1); slot < memoryRows {
+			offset := d.posIdx[slot] * d.dims
+			dst := d.data[offset : offset+d.dims]
+			for i, v := range x {
+				dst[i] = float64(v) * scale
 			}
 		}
-		d.rows = nil
+		d.Counts[source]++
+		return nil
 	}
-	if d.file == nil {
-		d.rows = append(d.rows, row)
-	} else if err := d.write(&row); err != nil {
-		return err
+	offset := len(d.data)
+	d.data = slices.Grow(d.data, d.dims)[:offset+d.dims]
+	dst := d.data[offset : offset+d.dims]
+	for i, v := range x {
+		dst[i] = float64(v) * scale
 	}
+	if source == Positive {
+		d.posIdx = append(d.posIdx, len(d.sources))
+	}
+	d.sources = append(d.sources, source)
 	d.Counts[source]++
 	return nil
 }
 
-func (d *Dataset) write(row *example) error {
-	d.record[0] = byte(row.source)
-	for i, v := range row.x {
-		binary.LittleEndian.PutUint32(d.record[1+4*i:], math.Float32bits(v))
-	}
-	_, err := d.writer.Write(d.record[:])
-	return err
-}
-
-func (d *Dataset) each(ctx context.Context, visit func(*example)) error {
-	if d.file == nil {
-		for i := range d.rows {
-			if i%64 == 0 && ctx.Err() != nil {
-				return ctx.Err()
-			}
-			visit(&d.rows[i])
-		}
-		return nil
-	}
-	if err := d.writer.Flush(); err != nil {
-		return err
-	}
-	if _, err := d.file.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	reader := bufio.NewReaderSize(d.file, 128*1024)
-	var row example
-	for ctx.Err() == nil {
-		_, err := io.ReadFull(reader, d.record[:])
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		row.source = Source(d.record[0])
-		for i := range row.x {
-			row.x[i] = math.Float32frombits(binary.LittleEndian.Uint32(d.record[1+4*i:]))
-		}
-		visit(&row)
-	}
-	return ctx.Err()
-}
-
 func (d *Dataset) Eligible() bool {
-	return d.Counts[Positive] >= MinimumPositives && d.Counts[Rejection]+d.Counts[Unlabeled] > 0
+	return d.dims > 0 && d.Counts[Positive] >= MinimumPositives && d.Counts[Rejection]+d.Counts[Unlabeled] > 0
 }
 
 // Both sides have mass 0.5. Rejections have at least 4x the per-example
 // influence of weak examples. The entire weak group receives at most the
 // rejection group's mass when both exist.
 func (d *Dataset) weights() [3]float64 {
-	p, n, u := d.Counts[0], d.Counts[1], d.Counts[2]
+	p, n, u := len(d.posIdx), d.Counts[Rejection], d.Counts[Unlabeled]
 	weakMass := float64(u)
 	if n > 0 {
 		weakMass = min(weakMass, 4*float64(n))
@@ -166,55 +114,90 @@ func (d *Dataset) weights() [3]float64 {
 	return w
 }
 
+func (d *Dataset) lossAndGrad(ctx context.Context, xMat *mat.Dense, xtMat mat.Matrix, params []float64, classWeights [3]float64, scores, factors, grad []float64) (float64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	n := len(d.sources)
+	w := params[:d.dims]
+	bias := params[d.dims]
+	gradW := grad[:d.dims]
+
+	mat.NewVecDense(n, scores).MulVec(xMat, mat.NewVecDense(d.dims, w))
+
+	loss := 0.5 * regularization * floats.Dot(w, w)
+	var gradBias float64
+	for i, src := range d.sources {
+		if i&255 == 0 && ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		score := bias + scores[i]
+		sign := 1.0
+		if src == Positive {
+			sign = -1
+		}
+		z := sign * score
+		exp := math.Exp(-math.Abs(z))
+		weight := classWeights[src]
+		loss += weight * (max(z, 0) + math.Log1p(exp))
+		sigmoid := 1 / (1 + exp)
+		if z < 0 {
+			sigmoid *= exp
+		}
+		factor := weight * sign * sigmoid
+		factors[i] = factor
+		gradBias += factor
+	}
+
+	mat.NewVecDense(d.dims, gradW).MulVec(xtMat, mat.NewVecDense(n, factors))
+	floats.AddScaled(gradW, regularization, w)
+	grad[d.dims] = gradBias
+	return loss, nil
+}
+
 // Fit uses the signed margin form of logistic loss. The bias is unpenalized.
 func (d *Dataset) Fit(ctx context.Context, initial []float64) ([]float64, error) {
 	if !d.Eligible() {
 		return nil, errors.New("insufficient tag examples")
 	}
-	if len(initial) != Dimensions+1 {
-		initial = make([]float64, Dimensions+1)
+	if len(initial) != d.dims+1 {
+		initial = make([]float64, d.dims+1)
 	}
-	weights := d.weights()
-	var evalErr error
-	objective := func(params, gradient []float64) float64 {
-		var loss float64
-		clear(gradient)
-		for i, w := range params[:Dimensions] {
-			loss += 0.5 * regularization * w * w
-			if gradient != nil {
-				gradient[i] = regularization * w
-			}
+	n := len(d.sources)
+	xMat := mat.NewDense(n, d.dims, d.data)
+	xtMat := xMat.T()
+	scores := make([]float64, n)
+	factors := make([]float64, n)
+
+	classWeights := d.weights()
+	lastX := make([]float64, d.dims+1)
+	lastGrad := make([]float64, d.dims+1)
+	var (
+		lastLoss  float64
+		haveCache bool
+		evalErr   error
+	)
+	evaluate := func(x []float64) {
+		if haveCache && slices.Equal(x, lastX) {
+			return
 		}
-		evalErr = d.each(ctx, func(row *example) {
-			score := params[Dimensions]
-			for j, v := range row.x {
-				score += float64(v) * params[j]
-			}
-			sign := 1.0
-			if row.source == Positive {
-				sign = -1
-			}
-			z := sign * score
-			exp := math.Exp(-math.Abs(z))
-			weight := weights[row.source]
-			loss += weight * (max(z, 0) + math.Log1p(exp))
-			if gradient != nil {
-				sigmoid := 1 / (1 + exp)
-				if z < 0 {
-					sigmoid *= exp
-				}
-				factor := weight * sign * sigmoid
-				for j, v := range row.x {
-					gradient[j] += factor * float64(v)
-				}
-				gradient[Dimensions] += factor
-			}
-		})
-		return loss
+		lastLoss, evalErr = d.lossAndGrad(ctx, xMat, xtMat, x, classWeights, scores, factors, lastGrad)
+		if evalErr == nil {
+			copy(lastX, x)
+			haveCache = true
+		} else {
+			haveCache = false
+		}
 	}
 	problem := optimize.Problem{
-		Func: func(x []float64) float64 { return objective(x, nil) },
-		Grad: func(g, x []float64) { objective(x, g) },
+		Func: func(x []float64) float64 {
+			evaluate(x)
+			return lastLoss
+		},
+		Grad: func(grad, x []float64) {
+			evaluate(x)
+			copy(grad, lastGrad)
+		},
 		Status: func() (optimize.Status, error) {
 			if ctx.Err() != nil {
 				return optimize.Failure, ctx.Err()

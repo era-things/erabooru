@@ -2,10 +2,14 @@
 
 package embed
 
-import "testing"
+import (
+	"testing"
+
+	"era/booru/internal/config"
+)
 
 func TestParseModelFiles(t *testing.T) {
-	files, err := parseModelFiles("a|remote/a|abc,b||,c|http://example.com/file|DEF")
+	files, err := config.ParseModelFiles("a|remote/a|abc,b||,c|http://example.com/file|DEF")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

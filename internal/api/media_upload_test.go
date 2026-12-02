@@ -97,7 +97,59 @@ func TestUploadRejectsExtraPartsWithoutLeavingOriginal(t *testing.T) {
 		t.Fatalf("extra part accepted: %d", response.Code)
 	}
 	count := 0
-	if err := store.WalkOriginals(func(string) error { count++; return nil }); err != nil || count != 0 {
+	if err := store.WalkOriginals(t.Context(), func(string) error { count++; return nil }); err != nil || count != 0 {
 		t.Fatalf("invalid upload left originals: %d %v", count, err)
+	}
+}
+
+func TestUploadAcceptsGenericContentTypeForKnownMediaExtension(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		wantErr     bool
+	}{
+		{"clip.mkv", "application/octet-stream", false},
+		{"photo.avif", "", false},
+		{"IMG_1234.HEIC", "image/heic", false},
+		{"IMG_1234.HEIC", "application/octet-stream", false},
+		{"scan.tif", "application/octet-stream", false},
+		{"image.bmp", "image/bmp", false},
+		{"notes.txt", "application/octet-stream", true},
+		{"clip.mkv", "text/plain", true},
+	} {
+		req := mediaUploadRequest(t, tc.name, tc.contentType, []byte("payload"), false)
+		reader, err := req.MultipartReader()
+		if err != nil {
+			t.Fatal(err)
+		}
+		part, err := reader.NextPart()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = readMediaFile(part)
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("readMediaFile(%q, %q) err=%v, wantErr=%v", tc.name, tc.contentType, err, tc.wantErr)
+		}
+	}
+}
+
+func TestUploadEnforcesMaxBytesLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store, err := storage.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := gin.New()
+	r.POST("/api/media", uploadMediaHandlerWith(nil, store, nil, nil, 64))
+
+	payload := bytes.Repeat([]byte("a"), 256)
+	response := httptest.NewRecorder()
+	r.ServeHTTP(response, mediaUploadRequest(t, "big.png", "image/png", payload, false))
+	if response.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized upload, got %d: %s", response.Code, response.Body)
+	}
+	count := 0
+	if err := store.WalkOriginals(t.Context(), func(string) error { count++; return nil }); err != nil || count != 0 {
+		t.Fatalf("oversized upload left originals: %d %v", count, err)
 	}
 }

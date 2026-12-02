@@ -11,38 +11,80 @@ import (
 	embed "era/booru/internal/embeddings"
 	"era/booru/internal/queue"
 	"era/booru/internal/search"
+	"era/booru/internal/workers/tagworker"
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 )
 
-func RegisterTagLearningRoutes(r *gin.Engine, pool *pgxpool.Pool, client *river.Client[pgx.Tx]) {
-	r.GET("/api/media/:id/tag-recommendations", tagRecommendationsHandler(pool))
-	r.POST("/api/media/:id/tag-feedback", tagFeedbackHandler(pool))
-	r.GET("/api/settings/tag-statistics", tagStatisticsStatusHandler(pool))
+func activeEmbeddingProfile(engine *embed.Engine) embed.Profile {
+	if engine == nil {
+		return embed.Profile{}
+	}
+	return engine.ActiveProfile()
+}
+
+func RegisterTagLearningRoutes(r *gin.Engine, pool *pgxpool.Pool, client *river.Client[pgx.Tx], notifier tagworker.Notifier, scorer *db.TagScorer, engine *embed.Engine) {
+	if scorer == nil {
+		scorer = db.NewTagScorer(pool)
+	}
+	r.GET("/api/media/:id/tag-recommendations", tagRecommendationsHandler(scorer))
+	r.POST("/api/media/:id/tag-feedback", tagFeedbackHandler(pool, notifier))
+	r.POST("/api/tags/feedback", tagFeedbackBatchHandler(pool, notifier))
+	r.GET("/api/settings/tag-statistics", tagStatisticsStatusHandler(pool, engine))
 	r.POST("/api/settings/tag-statistics/rebuild", func(c *gin.Context) {
 		profile := c.Query("legacy_profile")
-		if profile != "" && profile != embed.ActiveProfile().ID {
-			c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "Embedding profile changed. Refresh settings."})
-			return
+		var dims int
+		if profile != "" {
+			active := activeEmbeddingProfile(engine)
+			if profile != active.ID {
+				c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "Embedding profile changed. Refresh settings."})
+				return
+			}
+			dims = active.Dimensions
 		}
-		if err := queue.Enqueue(c.Request.Context(), client, queue.RebuildTagStatisticsArgs{LegacyProfile: profile}); err != nil {
-			log.Printf("enqueue tag statistics rebuild: %v", err)
-			c.AbortWithStatus(http.StatusInternalServerError)
+		if err := queue.Enqueue(c.Request.Context(), client, queue.RebuildTagStatisticsArgs{LegacyProfile: profile, LegacyDimensions: dims}); err != nil {
+			abortInternalError(c, "enqueue tag statistics rebuild", err)
 			return
 		}
 		c.Status(http.StatusAccepted)
 	})
 }
 
-func tagRecommendationsHandler(pool *pgxpool.Pool) gin.HandlerFunc {
+func tagFeedbackBatchHandler(pool *pgxpool.Pool, notifier tagworker.Notifier) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var body struct {
+			IDs    []string `json:"ids"`
+			Tag    string   `json:"tag"`
+			Action string   `json:"action"`
+		}
+		if !bindLimitedJSONOrAbort(c, &body, 32<<10) {
+			return
+		}
+		if !validMediaIDs(body.IDs) {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Provide between 1 and 100 valid media IDs."})
+			return
+		}
+		results, err := db.SetTagFeedbackBatch(c.Request.Context(), pool, body.IDs, strings.TrimSpace(body.Tag), body.Action)
+		if err != nil {
+			tagLearningError(c, err)
+			return
+		}
+		if notifier != nil {
+			notifier.NotifySync()
+		}
+		c.JSON(http.StatusOK, gin.H{"results": results})
+	}
+}
+
+func tagRecommendationsHandler(scorer *db.TagScorer) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id, ok := idParam(c)
 		if !ok {
 			return
 		}
-		result, err := db.RecommendTags(c.Request.Context(), pool, id)
+		result, err := scorer.RecommendTags(c.Request.Context(), id)
 		if err != nil {
 			tagLearningError(c, err)
 			return
@@ -51,7 +93,7 @@ func tagRecommendationsHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 	}
 }
 
-func tagFeedbackHandler(pool *pgxpool.Pool) gin.HandlerFunc {
+func tagFeedbackHandler(pool *pgxpool.Pool, notifier tagworker.Notifier) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var body struct {
 			Tag    string `json:"tag"`
@@ -64,6 +106,9 @@ func tagFeedbackHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 		if err := db.SetTagFeedback(c.Request.Context(), pool, id, strings.TrimSpace(body.Tag), body.Action); err != nil {
 			tagLearningError(c, err)
 			return
+		}
+		if notifier != nil {
+			notifier.NotifySync()
 		}
 		c.Status(http.StatusNoContent)
 	}
@@ -83,7 +128,7 @@ func tagLearningError(c *gin.Context, err error) {
 	}
 }
 
-func tagStatisticsStatusHandler(pool *pgxpool.Pool) gin.HandlerFunc {
+func tagStatisticsStatusHandler(pool *pgxpool.Pool, engine *embed.Engine) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()
 		state := "idle"
@@ -98,6 +143,6 @@ func tagStatisticsStatusHandler(pool *pgxpool.Pool) gin.HandlerFunc {
 			tagLearningError(c, err)
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"state": state, "rebuilt_at": rebuiltAt, "tags": tags, "legacy_embeddings": legacy, "active_profile": embed.ActiveProfile().ID})
+		c.JSON(http.StatusOK, gin.H{"state": state, "rebuilt_at": rebuiltAt, "tags": tags, "legacy_embeddings": legacy, "active_profile": activeEmbeddingProfile(engine).ID})
 	}
 }

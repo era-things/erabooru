@@ -108,7 +108,7 @@ func TestImportRejectsInvalidMetadataBeforeStorage(t *testing.T) {
 	} {
 		req, _ := importRequest(t, test.metadata, test.fileFirst, false)
 		r := gin.New()
-		r.POST("/api/media/import", importMediaHandler(nil, nil, nil, embed.Profile{ID: "test", Dimensions: 3}))
+		r.POST("/api/media/import", importMediaHandler(nil, nil, nil, func() embed.Profile { return embed.Profile{ID: "test", Dimensions: 3} }))
 		response := httptest.NewRecorder()
 		r.ServeHTTP(response, req)
 		if response.Code != test.status {
@@ -117,7 +117,7 @@ func TestImportRejectsInvalidMetadataBeforeStorage(t *testing.T) {
 	}
 	response := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(response)
-	embeddingProfileHandler(embed.Profile{})(ctx)
+	embeddingProfileHandler(func() embed.Profile { return embed.Profile{} })(ctx)
 	if response.Code != 503 {
 		t.Fatal("unavailable model advertised")
 	}

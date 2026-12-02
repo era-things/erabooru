@@ -1,9 +1,9 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { PAGE_SIZE } from '$lib/constants';
-	import TagAssistInput from '$lib/components/TagAssistInput.svelte';
-	import { buildSearchUrl, createRandomSeed } from '$lib/utils/searchParams';
+	import { PAGE_SIZE } from '#lib/constants.ts';
+	import TagAssistInput from '#lib/components/TagAssistInput.svelte';
+	import { buildSearchUrl, createRandomSeed, parseSearchParams } from '#lib/utils/searchParams.ts';
 
 	let tagQuery: string = $state('');
 	let sortQuery: string = $state('');
@@ -17,24 +17,12 @@
 		{ href: '/tags', key: 'tags', label: 'Tags' },
 		{ href: '/settings', key: 'settings', label: 'Settings' }
 	];
-	let active: TabKey = $props();
+	let { active }: { active: TabKey } = $props();
 
 	$effect(() => {
-		const params = page.url.searchParams;
-		const rawQuery = params.get('q') ?? '';
-		const vectorFlag = params.get('vector') === '1';
-		const hasVectorParam = params.has('vector_q');
-		const vectorParam = params.get('vector_q') ?? '';
-		if (params.get('sort') === 'random') {
-			tagQuery = rawQuery;
-			sortQuery = ':random';
-		} else if (vectorFlag && !hasVectorParam) {
-			tagQuery = '';
-			sortQuery = rawQuery;
-		} else {
-			tagQuery = rawQuery;
-			sortQuery = vectorParam;
-		}
+		const search = parseSearchParams(page.url.searchParams);
+		tagQuery = search.query;
+		sortQuery = search.vectorQuery;
 	});
 
 	function submitSearch(event: Event) {

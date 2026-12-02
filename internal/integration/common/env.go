@@ -1,7 +1,6 @@
 package common
 
 import (
-	"os"
 	"testing"
 
 	"era/booru/internal/config"
@@ -11,9 +10,9 @@ import (
 func SetupEnv(t testing.TB, dsn string) *config.Config {
 	t.Helper()
 
-	os.Setenv("POSTGRES_DSN", dsn)
-	os.Setenv("MEDIA_ROOT", t.TempDir())
-	os.Setenv("DEV_MODE", "true")
+	t.Setenv("POSTGRES_DSN", dsn)
+	t.Setenv("MEDIA_ROOT", t.TempDir())
+	t.Setenv("DEV_MODE", "true")
 	cfg, err := config.Load()
 	if err != nil {
 		t.Fatalf("load config: %v", err)

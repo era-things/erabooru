@@ -71,7 +71,7 @@ func TestMetadataExportImportRoundTrip(t *testing.T) {
 	}
 	r := gin.New()
 	r.GET("/export", exportTagsHandler(pool))
-	r.POST("/import", importTagsHandler(pool))
+	r.POST("/import", importTagsHandler(pool, nil, config.MetadataImportLimits{}))
 	export := func() (int, map[string]metadataRecord) {
 		t.Helper()
 		res := httptest.NewRecorder()
@@ -160,27 +160,20 @@ func TestMetadataExportImportRoundTrip(t *testing.T) {
 			t.Fatalf("round trip changed metadata: before=%+v after=%+v", before, after)
 		}
 		var count int
+		if _, err := db.SyncDirtyTagStatistics(ctx, pool); err != nil {
+			t.Fatal(err)
+		}
 		if err := pool.QueryRow(ctx, `SELECT negative_count FROM tag_statistics s JOIN tag t ON t.id=s.tag_id WHERE t.name=$1 AND profile='metadata-test'`, negative).Scan(&count); err != nil || count != 1 {
 			t.Fatalf("derived statistics: count=%d err=%v", count, err)
 		}
 	}
-	legacy := before[id]
-	legacy.Dates = append([]metadataDate(nil), legacy.Dates...)
-	legacy.NegativeTags = nil
-	legacy.OriginalName = nil
-	legacy.UploadedAt = nil
-	legacy.Dates[0].Value = "2021-02-03"
-	importItems(2, http.StatusOK, legacy)
-	_, afterLegacy := export()
-	if !reflect.DeepEqual(before[id].NegativeTags, afterLegacy[id].NegativeTags) || *afterLegacy[id].OriginalName != "original.png" {
-		t.Fatal("legacy import lost metadata")
-	}
 	invalid := before[id]
 	invalid.NegativeTags = []string{positive}
 	importItems(3, http.StatusBadRequest, invalid)
+	importItems(2, http.StatusBadRequest, before[id])
 	importItems(99, http.StatusBadRequest, before[id])
 	_, afterInvalid := export()
-	if !reflect.DeepEqual(afterLegacy, afterInvalid) {
+	if !reflect.DeepEqual(before[id], afterInvalid[id]) {
 		t.Fatal("invalid import modified metadata")
 	}
 	clear := before[id]
@@ -191,8 +184,34 @@ func TestMetadataExportImportRoundTrip(t *testing.T) {
 		t.Fatal("empty rejected list did not clear existing feedback")
 	}
 	var count int
-	if err := pool.QueryRow(ctx, `SELECT negative_count FROM tag_statistics s JOIN tag t ON t.id=s.tag_id WHERE t.name=$1 AND profile='metadata-test'`, negative).Scan(&count); err != nil || count != 0 {
+	if _, err := db.SyncDirtyTagStatistics(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT coalesce(sum(negative_count), 0)::bigint FROM tag_statistics s JOIN tag t ON t.id=s.tag_id WHERE t.name=$1 AND profile='metadata-test'`, negative).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("clearing feedback did not update statistics: count=%d err=%v", count, err)
 	}
 	importItems(3, http.StatusOK, metadataRecord{ID: id + "-missing", NegativeTags: []string{}})
+
+	importItems(3, http.StatusOK, before[id])
+	first := metadataRecord{
+		ID:           id,
+		OriginalName: &changedName,
+		UploadedAt:   &date,
+		Tags:         []string{negative},
+		NegativeTags: []string{positive},
+		Dates:        []metadataDate{{"upload", "2021-02-03"}},
+	}
+	last := metadataRecord{
+		ID:           id,
+		Tags:         []string{positive},
+		NegativeTags: []string{},
+	}
+	importItems(3, http.StatusOK, first, last)
+	_, afterDuplicates := export()
+	got := afterDuplicates[id]
+	if got.OriginalName == nil || *got.OriginalName != changedName ||
+		got.UploadedAt == nil || !got.UploadedAt.Equal(date) ||
+		len(got.NegativeTags) != 0 || !reflect.DeepEqual(got.Tags, last.Tags) || len(got.Dates) != 0 {
+		t.Fatalf("duplicate records lost sequential effects: %+v", got)
+	}
 }

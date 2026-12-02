@@ -1,16 +1,16 @@
 <script lang="ts">
-	import type { MediaPreviewItem } from '$lib/types/media';
-	import { mediaBorderClass } from '$lib/utils/media_utils';
-	let { item } = $props<{ item: MediaPreviewItem }>();
+	import type { MediaPreviewItem } from '#lib/types/media.ts';
+	import { mediaBorderClass } from '#lib/utils/media_utils.ts';
+	let { item }: { item: MediaPreviewItem } = $props();
 
 	const needsCrop = $derived(item.cropped);
+	const aspectRatioStyle = $derived(
+		item.width > 0 && item.height > 0 ? `aspect-ratio:${item.width}/${item.height}` : undefined
+	);
 </script>
 
 <a href={`/media/${item.id}`} class="group relative block">
-	<div
-		class="relative w-full overflow-hidden rounded-md"
-		style={`aspect-ratio:${item.width}/${item.height}`}
-	>
+	<div class="relative w-full overflow-hidden rounded-md" style={aspectRatioStyle}>
 		<img
 			src={item.url}
 			alt={'media ' + item.id}
@@ -27,6 +27,6 @@
 		{/if}
 	</div>
 	<div
-		class="absolute inset-0 rounded-md bg-black opacity-0 opacity-3 transition-opacity duration-200 group-hover:opacity-12"
+		class="absolute inset-0 rounded-md bg-black opacity-3 transition-opacity duration-200 group-hover:opacity-12"
 	></div>
 </a>

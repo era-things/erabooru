@@ -51,7 +51,7 @@ func TestMediaImportLifecycle(t *testing.T) {
 	}
 	profile := embed.Profile{ID: "test-profile", Dimensions: 768}
 	router := gin.New()
-	router.POST("/api/media/import", importMediaHandler(pool, store, client, profile))
+	router.POST("/api/media/import", importMediaHandler(pool, store, client, func() embed.Profile { return profile }))
 	router.POST("/api/media", uploadMediaHandler(pool, store, client))
 	file, err := os.ReadFile("../integration/testdata/img1.png")
 	if err != nil {
@@ -71,7 +71,7 @@ func TestMediaImportLifecycle(t *testing.T) {
 		t.Fatalf("extra part accepted: %d %s", response.Code, response.Body)
 	}
 	count := 0
-	if err := store.WalkOriginals(func(string) error { count++; return nil }); err != nil || count != 0 {
+	if err := store.WalkOriginals(ctx, func(string) error { count++; return nil }); err != nil || count != 0 {
 		t.Fatal("invalid import left a file", err)
 	}
 	response := upload(metadata, false)
@@ -87,7 +87,7 @@ func TestMediaImportLifecycle(t *testing.T) {
 	}
 	defer pool.Exec(context.Background(), "DELETE FROM media WHERE id=$1", result.ID)
 	var generation, mediaStatus, embeddingStatus, originalName string
-	var stored pgvector.Vector
+	var stored pgvector.HalfVector
 	if err := pool.QueryRow(ctx, `SELECT m.generation,m.status,e.status,e.value,m.original_name FROM media m JOIN media_embedding e ON e.media_id=m.id WHERE m.id=$1`, result.ID).Scan(&generation, &mediaStatus, &embeddingStatus, &stored, &originalName); err != nil {
 		t.Fatal(err)
 	}

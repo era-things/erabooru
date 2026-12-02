@@ -51,4 +51,5 @@ Thumbs.db
 #  Docker
 ############################
 /**/.dockerignore
+!/.dockerignore
 **/docker-compose.override.yml

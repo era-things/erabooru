@@ -1,44 +1,23 @@
 <script lang="ts">
-	import Column from './Column.svelte';
-	import { distributeRoundRobin } from '$lib/masonryDistribution';
-	import type { MediaPreviewItem } from '$lib/types/media';
-	import { ElementSize } from 'runed';
-	import { innerHeight, scrollY } from 'svelte/reactivity/window';
+	import MediaCard from '../media/MediaCard.svelte';
+	import { distributeByHeight } from '#lib/masonryDistribution.ts';
+	import type { MediaPreviewItem } from '#lib/types/media.ts';
+	import { innerWidth } from 'svelte/reactivity/window';
 
-	let {
-		items = [],
-		columnWidths = ['1fr', '1fr']
-	}: {
-		items: MediaPreviewItem[];
-		columnWidths: string[];
-	} = $props();
-
-	let columns = $derived(distributeRoundRobin(items, columnWidths.length));
-
-	let el = $state<HTMLElement>();
-	const rect = new ElementSize(() => el);
-
-	let scrolledPercentage = $derived.by(() => {
-		const y = scrollY.current ?? 0;
-		const maxScrollThroughContainer = rect.height - (innerHeight.current ?? 0);
-		if (!el || maxScrollThroughContainer <= 0) return 0;
-
-		// Measure in page coordinates now, including after history restoration or resizing.
-		const containerTop = el.getBoundingClientRect().top + y;
-		return clamp01((y - containerTop) / maxScrollThroughContainer);
-	});
-
-	function clamp01(value: number): number {
-		return Math.min(1, Math.max(0, value));
-	}
+	let { items }: { items: MediaPreviewItem[] } = $props();
+	const columnCount = $derived(Math.max(Math.floor((innerWidth.current ?? 0) / 300), 2));
+	const columns = $derived(distributeByHeight(items, columnCount));
 </script>
 
 <div
-	bind:this={el}
 	class="grid items-start gap-3"
-	style="grid-template-columns:{columnWidths.join(' ')}"
+	style:grid-template-columns={`repeat(${columnCount}, minmax(0, 1fr))`}
 >
-	{#each columns as col, index (index)}
-		<Column items={col} {scrolledPercentage} maxHeight={rect.height} />
+	{#each columns as column, index (index)}
+		<div class="flex flex-col gap-3">
+			{#each column as item (item.id)}
+				<MediaCard {item} />
+			{/each}
+		</div>
 	{/each}
 </div>

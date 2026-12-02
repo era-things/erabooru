@@ -4,11 +4,30 @@ services:
       - ./Caddyfile.dev:/etc/caddy/Caddyfile:ro
 
   app:
+    image: booru:cpu-dev
+    build:
+      target: cpu-dev
     environment:
       - DEV_MODE=true
+    develop:
+      watch:
+        - action: rebuild
+          path: ./cmd
+        - action: rebuild
+          path: ./internal
+        - action: rebuild
+          path: ./go.mod
+        - action: rebuild
+          path: ./go.sum
+        - action: rebuild
+          path: ./Dockerfile.prod
+        - action: rebuild
+          path: ./web/formats.go
+        - action: rebuild
+          path: ./web/src/lib/media-formats.json
 
   web:
-    image: node:20-bookworm
+    image: node:26-bookworm
     working_dir: /app
     command: sh /app/dev-start.sh
     environment:
