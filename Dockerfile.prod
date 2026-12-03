@@ -4,6 +4,7 @@
 # Update the Linux wheel pins in cpu-ort when bumping this release.
 ARG ONNXRUNTIME_VERSION=1.31.1
 ARG LIBVIPS_VERSION=8.18.8
+ARG HIGHWAY_VERSION=1.3.0
 ARG GO_VERSION=1.26.11
 
 # ---------- UI assets ----------
@@ -23,27 +24,45 @@ COPY --from=ui-build /src/web/build /
 # ---------- CPU libvips ----------
 FROM debian:bookworm-slim AS cpu-libvips
 ARG LIBVIPS_VERSION
+ARG HIGHWAY_VERSION
 
 RUN --mount=type=cache,id=apt-cache-bookworm-vips,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=apt-lists-bookworm-vips,target=/var/lib/apt/lists,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean \
  && apt-get update && apt-get install -y --no-install-recommends \
-    build-essential ca-certificates pkg-config meson ninja-build python3 \
+    build-essential ca-certificates cmake pkg-config meson ninja-build python3 \
     libglib2.0-dev libexpat1-dev zlib1g-dev libjpeg62-turbo-dev libpng-dev \
-    libtiff-dev libwebp-dev libexif-dev liborc-0.4-dev libheif-dev wget xz-utils
+    libtiff-dev libwebp-dev libexif-dev libheif-dev wget xz-utils
 
 RUN set -eux; \
+    wget -qO /tmp/highway.tar.gz "https://github.com/google/highway/releases/download/${HIGHWAY_VERSION}/highway-${HIGHWAY_VERSION}.tar.gz"; \
+    mkdir -p /tmp/highway; \
+    tar -xzf /tmp/highway.tar.gz -C /tmp/highway --strip-components=1; \
+    cmake -S /tmp/highway -B /tmp/highway/build \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/opt/libvips \
+      -DCMAKE_INSTALL_LIBDIR=lib \
+      -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+      -DBUILD_SHARED_LIBS=OFF \
+      -DHWY_ENABLE_TESTS=OFF \
+      -DHWY_ENABLE_EXAMPLES=OFF \
+      -DHWY_ENABLE_CONTRIB=OFF; \
+    cmake --build /tmp/highway/build -j"$(nproc)"; \
+    cmake --install /tmp/highway/build; \
+    rm -rf /tmp/highway /tmp/highway.tar.gz; \
     wget -qO /tmp/vips.tar.xz "https://github.com/libvips/libvips/releases/download/v${LIBVIPS_VERSION}/vips-${LIBVIPS_VERSION}.tar.xz"; \
     mkdir -p /tmp/libvips; \
     tar -xJf /tmp/vips.tar.xz -C /tmp/libvips --strip-components=1; \
     cd /tmp/libvips; \
-    meson setup build \
+    PKG_CONFIG_PATH=/opt/libvips/lib/pkgconfig meson setup build \
       --prefix=/opt/libvips --libdir=lib \
       --strip \
       -Dexamples=false \
       -Dintrospection=disabled \
       -Ddeprecated=true \
       -Dmodules=enabled \
+      -Dhighway=enabled \
+      -Dorc=disabled \
       -Dmagick=disabled \
       -Dopenslide=disabled \
       -Dpdfium=disabled \
@@ -116,7 +135,7 @@ RUN --mount=type=cache,id=apt-cache-bookworm-go,target=/var/cache/apt,sharing=lo
     rm -f /etc/apt/apt.conf.d/docker-clean \
  && apt-get update && apt-get install -y --no-install-recommends \
     pkg-config libglib2.0-dev libexpat1-dev zlib1g-dev libjpeg62-turbo-dev \
-    libpng-dev libtiff-dev libwebp-dev libexif-dev liborc-0.4-dev
+    libpng-dev libtiff-dev libwebp-dev libexif-dev
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -156,6 +175,7 @@ RUN --mount=type=cache,id=go-build-bookworm-${TARGETARCH}-vips-${LIBVIPS_VERSION
 FROM ubuntu:22.04 AS gpu-libvips
 ARG TARGETARCH
 ARG LIBVIPS_VERSION
+ARG HIGHWAY_VERSION
 
 RUN if [ "${TARGETARCH:-amd64}" != "amd64" ]; then echo "gpu-cuda12 target requires linux/amd64" >&2; exit 1; fi
 
@@ -163,22 +183,39 @@ RUN --mount=type=cache,id=apt-cache-ubuntu-vips,target=/var/cache/apt,sharing=lo
     --mount=type=cache,id=apt-lists-ubuntu-vips,target=/var/lib/apt/lists,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean \
  && apt-get update && apt-get install -y --no-install-recommends \
-    build-essential ca-certificates pkg-config meson ninja-build python3 \
+    build-essential ca-certificates cmake pkg-config meson ninja-build python3 \
     libglib2.0-dev libexpat1-dev zlib1g-dev libjpeg-turbo8-dev libpng-dev \
-    libtiff-dev libwebp-dev libexif-dev liborc-0.4-dev libheif-dev wget xz-utils
+    libtiff-dev libwebp-dev libexif-dev libheif-dev wget xz-utils
 
 RUN set -eux; \
+    wget -qO /tmp/highway.tar.gz "https://github.com/google/highway/releases/download/${HIGHWAY_VERSION}/highway-${HIGHWAY_VERSION}.tar.gz"; \
+    mkdir -p /tmp/highway; \
+    tar -xzf /tmp/highway.tar.gz -C /tmp/highway --strip-components=1; \
+    cmake -S /tmp/highway -B /tmp/highway/build \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/opt/libvips \
+      -DCMAKE_INSTALL_LIBDIR=lib \
+      -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+      -DBUILD_SHARED_LIBS=OFF \
+      -DHWY_ENABLE_TESTS=OFF \
+      -DHWY_ENABLE_EXAMPLES=OFF \
+      -DHWY_ENABLE_CONTRIB=OFF; \
+    cmake --build /tmp/highway/build -j"$(nproc)"; \
+    cmake --install /tmp/highway/build; \
+    rm -rf /tmp/highway /tmp/highway.tar.gz; \
     wget -qO /tmp/vips.tar.xz "https://github.com/libvips/libvips/releases/download/v${LIBVIPS_VERSION}/vips-${LIBVIPS_VERSION}.tar.xz"; \
     mkdir -p /tmp/libvips; \
     tar -xJf /tmp/vips.tar.xz -C /tmp/libvips --strip-components=1; \
     cd /tmp/libvips; \
-    meson setup build \
+    PKG_CONFIG_PATH=/opt/libvips/lib/pkgconfig meson setup build \
       --prefix=/opt/libvips --libdir=lib \
       --strip \
       -Dexamples=false \
       -Dintrospection=disabled \
       -Ddeprecated=true \
       -Dmodules=enabled \
+      -Dhighway=enabled \
+      -Dorc=disabled \
       -Dmagick=disabled \
       -Dopenslide=disabled \
       -Dpdfium=disabled \
@@ -226,7 +263,7 @@ RUN --mount=type=cache,id=apt-cache-ubuntu-go,target=/var/cache/apt,sharing=lock
  && apt-get update && apt-get install -y --no-install-recommends \
     build-essential ca-certificates pkg-config libglib2.0-dev libexpat1-dev \
     zlib1g-dev libjpeg-turbo8-dev libpng-dev libtiff-dev libwebp-dev \
-    libexif-dev liborc-0.4-dev
+    libexif-dev
 
 COPY --from=go-toolchain /usr/local/go /usr/local/go
 ENV GOROOT=/usr/local/go
@@ -265,7 +302,7 @@ RUN --mount=type=cache,id=apt-cache-bookworm-runtime,target=/var/cache/apt,shari
     apt-get update; \
     apt-get install -y --no-install-recommends \
         ca-certificates libglib2.0-0 libexpat1 zlib1g libc6 libgcc-s1 libstdc++6 \
-        liborc-0.4-0 libjpeg62-turbo libpng16-16 libtiff6 \
+        libjpeg62-turbo libpng16-16 libtiff6 \
         libwebp7 libwebpdemux2 libwebpmux3 libexif12 libheif1 wget; \
     useradd --system --uid 65532 --create-home app; \
     mkdir -p /data/media /cache/models; chown -R app /data/media /cache; \
@@ -273,6 +310,7 @@ RUN --mount=type=cache,id=apt-cache-bookworm-runtime,target=/var/cache/apt,shari
     chmod 0755 /healthcheck
 COPY --from=cpu-libvips /opt/libvips/lib /opt/libvips/lib
 COPY --from=cpu-libvips /opt/libvips/share /opt/libvips/share
+RUN rm -rf /opt/libvips/lib/pkgconfig /opt/libvips/lib/cmake /opt/libvips/lib/*.a
 COPY --from=cpu-ort /opt/onnxruntime /opt/onnxruntime
 COPY --from=cpu-ffmpeg /ffmpeg /ffprobe /usr/local/bin/
 COPY --from=cpu-ffmpeg /versions.json /usr/share/doc/ffmpeg/versions.json
@@ -300,13 +338,14 @@ RUN --mount=type=cache,id=apt-cache-ubuntu-runtime,target=/var/cache/apt,sharing
     apt-get install -y --no-install-recommends \
         ca-certificates libgcc-s1 libstdc++6 \
         libjpeg-turbo8 libpng16-16 libtiff5 \
-        libwebp7 libwebpdemux2 libwebpmux3 libexif12 liborc-0.4-0 libheif1 wget; \
+        libwebp7 libwebpdemux2 libwebpmux3 libexif12 libheif1 wget; \
     useradd --system --uid 65532 --create-home app; \
     mkdir -p /data/media /cache/models; chown -R app /data/media /cache; \
     printf '%s\n' '#!/bin/sh' 'exec wget -q -O /dev/null http://127.0.0.1:8080/health' > /healthcheck; \
     chmod 0755 /healthcheck
 COPY --from=gpu-libvips /opt/libvips/lib /opt/libvips/lib
 COPY --from=gpu-libvips /opt/libvips/share /opt/libvips/share
+RUN rm -rf /opt/libvips/lib/pkgconfig /opt/libvips/lib/cmake /opt/libvips/lib/*.a
 COPY --from=gpu-ort /opt/onnxruntime /opt/onnxruntime
 COPY --from=cpu-ffmpeg /ffmpeg /ffprobe /usr/local/bin/
 COPY --from=cpu-ffmpeg /versions.json /usr/share/doc/ffmpeg/versions.json
